@@ -40,14 +40,6 @@
 | `icon-512-maskable.png` | 安卓自适应图标 |
 | `favicon.png` | 浏览器页签小图标 |
 
-## 部署到 GitHub Pages
-
-1. 新建一个 Public 仓库
-2. 把本目录下的所有文件上传到仓库根目录
-3. 进入 Settings → Pages
-4. Source 选择 `Deploy from a branch`，分支选 `main`，目录选 `/ (root)`，点 Save
-5. 等 1~2 分钟，访问 `https://你的用户名.github.io/仓库名/`
-
 ## 本地运行
 
 直接双击 `index.html` 用浏览器打开即可。若浏览器限制本地文件，可以用任意静态服务器：
