@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#1b2f4d">
+<title>努努跑酷 · 像素风跑酷</title>
+<!-- ══ PWA：让手机可以把游戏「添加到主屏幕」，像 App 一样打开 ══ -->
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="努努跑酷">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="description" content="努努跑酷 —— 像素风横版跑酷小游戏">
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{height:100%;overflow:hidden;background:#0a1018;
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+    user-select:none;-webkit-user-select:none;touch-action:none;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(ellipse at 50% 40%,#1a2b40 0%,#080d14 100%);}
+  canvas{display:block;image-rendering:pixelated;image-rendering:crisp-edges;
+    -ms-interpolation-mode:nearest-neighbor;
+    box-shadow:0 0 0 2px #2a3f52, 0 12px 48px rgba(0,0,0,.6), 0 0 80px rgba(90,180,220,.12);
+    border-radius:2px;}
+  /* 横屏提示 */
+  #rotate{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+    background:#0a1018;color:#8fbcd0;font-size:15px;letter-spacing:2px;text-align:center;line-height:1.9;z-index:10;}
+  #rotate small{display:block;font-size:12px;color:#4f7488;margin-top:8px;letter-spacing:1px;}
+  @media (orientation:portrait) and (max-height:520px){
+    #rotate{display:flex;}
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<div id="rotate">请把手机横过来呀<div><small>横屏玩起来更舒服</small></div></div>
+<script>
+(()=>{
+"use strict";
+
+/* ══════════════ 核心参数 ══════════════ */
+const W = 320, H = 180;          // 内部分辨率
+const GROUND_Y = H - 22;          // 地面线
+const GRAV = 0.58;
+const JUMP_V = -9.2;          // 跳得更高，滞空更久，容错更好
+const BASE_SPEED = 2.1;
+const MAX_SPEED = 5.6;
+const STEP = 1/60;
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d', { alpha: false });
+ctx.imageSmoothingEnabled = false;
+cv.width = W; cv.height = H;
+
+/* 自适应缩放 */
+function resize(){
+  const vw = innerWidth, vh = innerHeight;
+  let s = Math.min(vw / W, vh / H);
+  // 留一点边距
+  s = s * 0.96;
+  // 优先整数倍以获得最锐利的像素
+  const si = Math.floor(s);
+  if (si >= 2 && si / s > 0.82) s = si;
+  cv.style.width  = Math.round(W * s) + 'px';
+  cv.style.height = Math.round(H * s) + 'px';
+}
+
+/* ══════════════ 主角精灵 ══════════════ */
+const HERO_SRC = "data:image/png;base64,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";
+const hero = new Image();
+let heroReady = false;
+hero.onload = () => { heroReady = true; };
+hero.onerror = () => { heroReady = false; console.warn('主角图片加载失败'); };
+hero.src = HERO_SRC;
+// base64 图片通常同步就有尺寸，兜底检查一次
+if (hero.complete && hero.naturalWidth > 0) heroReady = true;
+
+const HERO_H = 54;                              // 稍微收一点，画面更稳
+const HERO_W = Math.round(HERO_H * 39 / 64);   // 侧面精灵 39×64，横向更宽
+
+/* ══════════════ 状态 ══════════════ */
+/* 侧面精灵的身体中心偏右（飘带拖尾在左侧），统一用它算身体位置 */
+const BODY_CX_RATIO = 0.62;
+function bodyCX(){ return player.x + player.w * BODY_CX_RATIO; }
+function bodyCY(){ return player.y + player.h * 0.5; }
+
+const ST = { READY:0, PLAY:1, OVER:2 };
+let state = ST.READY;
+let time = 0, acc = 0, last = null;
+let shake = 0, overTime = 0;
+let score = 0, best = 0, dist = 0, speed = BASE_SPEED;
+let obstacles = [], particles = [], clouds = [], stars = [], hills = [];
+let rings = [], popups = [];      // 吃光点的光环、飘字
+let dangerGlow = 0;                // 危险提示强度
+let skyWarmth = 0;                 // 天空暖度 0~1（跑得越久越暖）
+let muteBtn = null;                // 静音按钮命中区（内部分辨率坐标）
+
+const player = {
+  x: 50, y: 0, vy: 0, w: HERO_W, h: HERO_H,
+  onGround: true, squash: 0, trail: [], rot: 0,
+  invuln: 0,         // 起跳瞬间的短暂无敌（提升手感）
+  scaleY: 1,         // 纵向拉伸（1 = 正常）
+  scaleVY: 0         // 拉伸速度（弹簧用）
+};
+
+try { best = parseInt(localStorage.getItem('nunu_best') || '0', 10) || 0; } catch(e){ best = 0; }
+
+/* ══════════════ 音效（Web Audio 实时合成，无外部文件） ══════════════ */
+const Sfx = (() => {
+  let ac = null;
+  let master = null;
+  let muted = false;
+  let ready = false;
+
+  function init(){
+    if (ready) return true;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ac = new AC();
+      master = ac.createGain();
+      master.gain.value = 0.72;
+      master.connect(ac.destination);
+      ready = true;
+      return true;
+    } catch(e){ return false; }
+  }
+
+  /* 浏览器要求用户交互后才能出声 */
+  function unlock(){
+    if (!init()) return;
+    if (ac.state === 'suspended') ac.resume();
+  }
+
+  function now(){ return ac.currentTime; }
+
+  /* 单个音：频率可滑动 */
+  function tone(freq, dur, type, vol, slideTo, delay){
+    if (!ready || muted) return;
+    const t0 = now() + (delay || 0);
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = type || 'square';
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    // 快速起音，指数衰减，听感更"脆"
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol || 0.18, t0 + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g); g.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  /* 噪声：用于落地尘土、撞击 */
+  function noise(dur, vol, filterFreq, delay){
+    if (!ready || muted) return;
+    const t0 = now() + (delay || 0);
+    const len = Math.max(1, Math.floor(ac.sampleRate * dur));
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++){
+      // 快速衰减的噪声
+      const k = 1 - i / len;
+      d[i] = (Math.random() * 2 - 1) * k * k;
+    }
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    const f = ac.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.setValueAtTime(filterFreq || 1200, t0);
+    f.frequency.exponentialRampToValueAtTime(200, t0 + dur);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(vol || 0.2, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(f); f.connect(g); g.connect(master);
+    src.start(t0);
+  }
+
+  return {
+    unlock,
+    isMuted(){ return muted; },
+    toggle(){
+      muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 0.72;
+      return muted;
+    },
+    /* 起跳：往上滑的"咻" */
+    jump(){
+      if (!init()) return;
+      tone(300, 0.14, 'square', 0.14, 760);
+      tone(600, 0.08, 'sine', 0.07, 1100, 0.01);
+    },
+    /* 吃光点：清脆的两声叮 */
+    pickup(){
+      if (!init()) return;
+      tone(880, 0.06, 'sine', 0.16);
+      tone(1320, 0.09, 'sine', 0.13, null, 0.05);
+    },
+    /* 落地：低频重击 + 碎石噪声，砸得越狠越震撼 */
+    land(power){
+      if (!init()) return;
+      const p = Math.min(1, Math.max(0.35, power || 0.6));
+
+      // 1) 低频"轰"：闷而有力，直接感觉胸口震一下
+      const thump = ac.createOscillator();
+      const tGain = ac.createGain();
+      thump.type = 'sine';
+      const t0 = now();
+      thump.frequency.setValueAtTime(190 * p + 70, t0);
+      thump.frequency.exponentialRampToValueAtTime(38, t0 + 0.22);
+      tGain.gain.setValueAtTime(0.0001, t0);
+      tGain.gain.exponentialRampToValueAtTime(0.55 * p, t0 + 0.012);
+      tGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.32);
+      thump.connect(tGain); tGain.connect(master);
+      thump.start(t0); thump.stop(t0 + 0.36);
+
+      // 2) 中频"啪"：给点冲击的"脆"
+      const crack = ac.createOscillator();
+      const cGain = ac.createGain();
+      crack.type = 'triangle';
+      crack.frequency.setValueAtTime(520 * p + 200, t0);
+      crack.frequency.exponentialRampToValueAtTime(90, t0 + 0.09);
+      cGain.gain.setValueAtTime(0.0001, t0);
+      cGain.gain.exponentialRampToValueAtTime(0.22 * p, t0 + 0.005);
+      cGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.13);
+      crack.connect(cGain); cGain.connect(master);
+      crack.start(t0); crack.stop(t0 + 0.16);
+
+      // 3) 碎石/扬尘噪声：宽带沙沙声，衰减稍慢
+      const len = Math.max(1, Math.floor(ac.sampleRate * 0.30));
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++){
+        const k = 1 - i / len;
+        d[i] = (Math.random() * 2 - 1) * Math.pow(k, 1.6);
+      }
+      const nSrc = ac.createBufferSource();
+      nSrc.buffer = buf;
+      const nf = ac.createBiquadFilter();
+      nf.type = 'lowpass';
+      nf.frequency.setValueAtTime(2600, t0);
+      nf.frequency.exponentialRampToValueAtTime(320, t0 + 0.28);
+      const nGain = ac.createGain();
+      nGain.gain.setValueAtTime(0.34 * p, t0);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.30);
+      nSrc.connect(nf); nf.connect(nGain); nGain.connect(master);
+      nSrc.start(t0);
+    },
+    /* 撞击结束：下滑的失败音 */
+    over(){
+      if (!init()) return;
+      tone(420, 0.10, 'square', 0.15);
+      tone(300, 0.12, 'square', 0.14, null, 0.09);
+      tone(180, 0.26, 'square', 0.13, 70, 0.19);
+      noise(0.22, 0.10, 700, 0.05);
+    },
+    /* 开始游戏：上扬的三音 */
+    start(){
+      if (!init()) return;
+      tone(523, 0.09, 'square', 0.11);
+      tone(659, 0.09, 'square', 0.11, null, 0.08);
+      tone(784, 0.14, 'square', 0.12, null, 0.16);
+    }
+  };
+})();
+
+/* ══════════════ 场景初始化 ══════════════ */
+function rnd(a,b){ return a + Math.random()*(b-a); }
+
+function initClouds(){
+  clouds = [];
+  for (let i=0;i<6;i++){
+    clouds.push({
+      x: rnd(-40, W+40), y: rnd(14, 62), s: rnd(0.5, 1.2), sp: rnd(0.06, 0.18)
+    });
+  }
+}
+function initStars(){
+  stars = [];
+  for (let i=0;i<38;i++){
+    stars.push({
+      x: Math.random()*W, y: Math.random()*70,
+      s: Math.random() < 0.22 ? 2 : 1,
+      ph: Math.random()*6.28
+    });
+  }
+}
+/* 远山：离屏生成一次，用平移做视差 */
+function initHills(){
+  hills = [
+    { baseY: H*0.585, col: '#3a5a70', amp: 32, par: 0.10, off: 0,  seed: 3  },
+    { baseY: H*0.685, col: '#2b465a', amp: 24, par: 0.18, off: 60, seed: 8  },
+    { baseY: H*0.775, col: '#203647', amp: 17, par: 0.28, off: 140,seed: 15 }
+  ];
+  for (const h of hills){
+    // 生成一段 2W 宽的山脊高度表，循环使用避免接缝
+    const pts = [];
+    const ph1 = (h.seed*1.7)%6.28, ph2 = (h.seed*3.1)%6.28, ph3 = (h.seed*5.3)%6.28;
+    for (let x=0;x<W*2;x++){
+      const t = x + h.off;
+      let v = Math.sin(t*0.011 + ph1)*0.55 + Math.sin(t*0.029 + ph2)*0.3
+            + Math.sin(t*0.067 + ph3)*0.15;
+      v = Math.max(0, v) * h.amp + h.amp*0.15;
+      pts.push(v);
+    }
+    h.pts = pts;
+  }
+}
+
+function reset(){
+  obstacles = []; particles = [];
+  rings = []; popups = []; dangerGlow = 0; skyWarmth = 0;
+  speed = BASE_SPEED; score = 0; dist = 0; shake = 0;
+  player.y = GROUND_Y - player.h;
+  player.vy = 0; player.onGround = true; player.squash = 0;
+  player.scaleY = 1; player.scaleVY = 0;
+  player.trail = []; player.rot = 0;
+  spawnTimer = 60;
+  // 重置随机种子，让每局地形不完全相同（模拟真实随机）
+  for (const c of clouds){ c.y = 14 + Math.random()*48; }
+}
+
+/* ══════════════ 输入 ══════════════ */
+let spawnTimer = 60;
+
+function doJump(){
+  Sfx.unlock();                     // 首次交互解锁音频
+  if (state === ST.READY){ startGame(); return; }
+  if (state === ST.OVER){
+    if (time - overTime > 0.5) startGame();
+    return;
+  }
+  if (player.onGround){
+    player.vy = JUMP_V;
+    player.onGround = false;
+    player.invuln = 0.22;      // 起跳后短暂无敌，给足离地时间
+    Sfx.jump();                // 起跳音效
+    // 弹射感：先猛拉长，再用弹簧弹回
+    player.scaleY = 1.34;   // 拉长 34%
+    player.scaleVY = 0;
+    // 地面冲击环
+    rings.push({ x: bodyCX(), y: GROUND_Y - 1, r: 3, life: 1, color: '#cfe8ff' });
+    for (let i=0;i<12;i++){
+      particles.push({
+        x: bodyCX() + rnd(-6,6),
+        y: player.y + player.h,
+        vx: rnd(-2.2,2.2), vy: rnd(0.3,2.4),
+        life: 1, dec: rnd(0.03,0.05), size: rnd(1,2.6),
+        col: Math.random()<0.5 ? '#ffd977' : '#ffb347'
+      });
+    }
+  }
+}
+
+addEventListener('keydown', e=>{
+  if (e.code==='Space'||e.code==='ArrowUp'||e.code==='KeyW'||e.code==='Enter'){
+    e.preventDefault();
+    Sfx.unlock();
+    doJump();
+  }
+  if (e.code==='KeyM'){ Sfx.unlock(); Sfx.toggle(); }
+}, {passive:false});
+
+/* 把点击位置换算成内部分辨率坐标，判断是否点到了静音按钮 */
+function hitMute(e){
+  if (!muteBtn) return false;
+  const r = cv.getBoundingClientRect();
+  const px = (e.clientX - r.left) / r.width * W;
+  const py = (e.clientY - r.top) / r.height * H;
+  // 按钮偏小，给一点点击余量
+  const pad = 4;
+  return px >= muteBtn.x - pad && px <= muteBtn.x + muteBtn.w + pad &&
+         py >= muteBtn.y - pad && py <= muteBtn.y + muteBtn.h + pad;
+}
+
+function onPointer(e){
+  e.preventDefault();
+  Sfx.unlock();
+  if (hitMute(e)){
+    Sfx.toggle();
+    Sfx.pickup();     // 给个反馈音
+    return;
+  }
+  doJump();
+}
+
+cv.addEventListener('pointerdown', onPointer, {passive:false});
+cv.addEventListener('touchstart', onPointer, {passive:false});
+
+function startGame(){
+  reset();
+  state = ST.PLAY;
+  acc = 0;
+  Sfx.start();          // 开局音效
+}
+
+/* ══════════════ 障碍生成 ══════════════ */
+function spawnObstacle(){
+  if (Math.random() < 0.70){
+    // 地面石块：窄而矮，一次跳跃干脆跨过
+    const h = rnd(10, 18);
+    const w = rnd(9, 14);
+    obstacles.push({ type:'rock', x: W+16, y: GROUND_Y-h, w, h, dead:false, seed: Math.random()*100 });
+  } else {
+    // 光点簇
+    const cy = GROUND_Y - rnd(42, 68);
+    for (let i=0;i<3;i++){
+      obstacles.push({
+        type:'orb', x: W+16 + i*12, y: cy + Math.sin(i*1.1)*5,
+        w: 5, h: 5, dead:false, ph: Math.random()*6.28
+      });
+    }
+  }
+}
+
+/* ══════════════ 更新 ══════════════ */
+function update(dt){
+  time += dt;
+
+  // 云与粒子在所有状态下都动
+  for (const c of clouds){
+    c.x -= c.sp + (state===ST.PLAY ? speed*0.10 : 0.10);
+    if (c.x < -50){ c.x = W + rnd(10,50); c.y = rnd(12,62); }
+  }
+  updateParticles();
+  if (shake > 0.15) shake *= 0.88; else shake = 0;
+
+  if (state !== ST.PLAY) return;
+
+  /* 速度与分数 */
+  speed = Math.min(MAX_SPEED, BASE_SPEED + dist*0.00042);
+  dist += speed;
+  score = Math.floor(dist / 24);
+  // 天空慢慢转暖：跑到约 72000 时达到最暖
+  skyWarmth = Math.min(1, dist / 72000);
+
+  /* 物理 */
+  player.vy += GRAV;
+  player.y += player.vy;
+
+  if (player.y + player.h >= GROUND_Y){
+    if (!player.onGround){
+      // 砸地感：按冲击速度决定压扁程度
+      const impact = Math.min(1, Math.max(0.28, (player.vy - 1.2) / 7));
+      player.scaleY = 1 - (0.24 + impact * 0.15);   // 压到 0.61~0.76
+      player.scaleVY = 0;
+      player.squash = 0.09 + impact * 0.08;
+      Sfx.land(0.45 + impact * 0.55);   // 落地音效，砸得越狠越响
+      // 落地尘土更多更散
+      const dustN = 6 + Math.round(impact * 8);
+      for (let i=0;i<dustN;i++){
+        particles.push({
+          x: bodyCX() + rnd(-8,8), y: GROUND_Y,
+          vx: rnd(-3.0,3.0), vy: rnd(-1.8,-0.1),
+          life:1, dec: rnd(0.045,0.07), size: rnd(1,2.6), col:'#cbe6d3'
+        });
+      }
+      // 震屏更明显
+      shake = Math.max(shake, 1.6 + impact * 2.6);
+    }
+    player.y = GROUND_Y - player.h;
+    player.vy = 0;
+    player.onGround = true;
+  } else {
+    player.onGround = false;
+  }
+  player.squash *= 0.85;
+
+  /* ── 弹性弹簧：自动回到 1，带阻尼和余震 ── */
+  const K = 0.34;      // 弹力（越大回得越快）
+  const DAMP = 0.72;   // 阻尼（越小越"弹"）
+  player.scaleVY += (1 - player.scaleY) * K;
+  player.scaleVY *= DAMP;
+  player.scaleY += player.scaleVY;
+  // 限幅，避免夸张到看不下去
+  player.scaleY = Math.max(0.50, Math.min(1.55, player.scaleY));
+
+  if (player.invuln > 0) player.invuln -= dt;
+
+  /* 拖尾：从身体后侧飘出，跟着跑动节奏 */
+  if (Math.random() < 0.45){
+    const bobOff = player.onGround ? Math.sin(time * (9 + speed*1.9)) * 1.8 : 0;
+    player.trail.push({
+      x: player.x + rnd(2, 8),
+      y: player.y + rnd(14, 40) + bobOff,
+      life: 1, size: rnd(1, 2.2)
+    });
+  }
+  for (const t of player.trail){ t.life -= 0.055; t.x -= speed*0.3; }
+  player.trail = player.trail.filter(t => t.life > 0);
+
+  /* 生成障碍 */
+  spawnTimer -= speed;
+  if (spawnTimer <= 0){
+    spawnObstacle();
+    // 关键：保证"跳过一次后落地，才可能遇到下一块"
+    // 跳跃滞空 ≈ 2*|JUMP_V|/GRAV ≈ 28 帧，最高速 5.6 时前进约 157px
+    // 因此最小间距要 > 157 + 角色宽度，留出安全余量
+    const jumpSpan = (2 * Math.abs(JUMP_V) / GRAV) * speed;
+    spawnTimer = jumpSpan + 40 + rnd(0, 70);
+  }
+
+  /* 障碍更新 */
+  for (const o of obstacles){
+    o.x -= speed;
+    if (o.type === 'orb' && !o.dead){
+      const px = bodyCX(), py = bodyCY();
+      if (Math.abs(px - (o.x+2.5)) < 13 && Math.abs(py - (o.y+2.5)) < 15){
+        o.dead = true;
+        score += 5;
+        Sfx.pickup();          // 吃光点音效
+        // 金色火花：放射状飞散
+        for (let i=0;i<10;i++){
+          const ang = (i / 10) * Math.PI * 2 + rnd(-0.3, 0.3);
+          const spd = rnd(1.2, 2.6);
+          particles.push({
+            x:o.x+2, y:o.y+2,
+            vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 0.3,
+            life:1, dec: rnd(0.035,0.055), size: rnd(1,2.2),
+            col: Math.random()<0.4 ? '#fffdf0' : (Math.random()<0.6 ? '#ffe98a' : '#ffb347')
+          });
+        }
+        // 扩散光环
+        rings.push({ x:o.x+2.5, y:o.y+2.5, r:2, life:1 });
+        // 冒个小小的 +5
+        popups.push({ x:o.x+2.5, y:o.y-2, life:1, text:'+5' });
+      }
+    }
+  }
+
+  /* 危险提示：石块逼近角色时，屏幕边缘泛起暖红色 */
+  let nearDanger = false;
+  for (const o of obstacles){
+    if (o.dead || o.type === 'orb') continue;
+    const gap = o.x - (player.x + player.w);
+    if (gap > -10 && gap < 46) { nearDanger = true; break; }
+  }
+  // 平滑逼近目标值
+  const target = nearDanger ? 1 : 0;
+  dangerGlow += (target - dangerGlow) * 0.18;
+
+  /* 碰撞：只取身体核心区域（飘带、斗篷拖尾不参与），手感更宽松 */
+  if (player.invuln > 0) return;    // 起跳瞬间无敌
+  const bodyX0 = player.x + player.w * 0.34;
+  const bodyW  = player.w * 0.52;
+  const padX = 3, padY = 4;
+  const pl = bodyX0 + padX, pr = bodyX0 + bodyW - padX;
+  const pt = player.y + padY, pb = player.y + player.h - padY;
+  for (const o of obstacles){
+    if (o.dead || o.type === 'orb') continue;
+    const ot = o.y + padY + 2, ob = o.y + o.h;
+    if (pr > o.x + padX && pl < o.x + o.w - padX && pb > ot && pt < ob){
+      gameOver();
+      return;
+    }
+  }
+
+  obstacles = obstacles.filter(o => o.x > -40 && !o.dead);
+}
+
+function updateParticles(){
+  for (const p of particles){
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.045;
+    p.life -= p.dec;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  /* 扩散光环 */
+  for (const r of rings){
+    r.r += 1.35;
+    r.life -= 0.065;
+    r.x -= speed * 0.3;
+  }
+  rings = rings.filter(r => r.life > 0);
+
+  /* 飘字 */
+  for (const u of popups){
+    u.y -= 0.55;
+    u.life -= 0.028;
+    u.x -= speed * 0.3;
+  }
+  popups = popups.filter(u => u.life > 0);
+}
+
+function gameOver(){
+  state = ST.OVER;
+  overTime = time;
+  shake = 6;
+  Sfx.over();            // 撞击结束音效
+  if (score > best){
+    best = score;
+    try { localStorage.setItem('nunu_best', String(best)); } catch(e){}
+  }
+  for (let i=0;i<20;i++){
+    particles.push({
+      x: bodyCX(), y: bodyCY(),
+      vx: rnd(-3.2,3.2), vy: rnd(-3.2,2.0),
+      life:1, dec: rnd(0.025,0.045), size: rnd(1,2.6),
+      col: Math.random()<0.35 ? '#ff8a5b' : (Math.random()<0.5 ? '#ffd977' : '#fff3c4')
+    });
+  }
+}
+
+/* ══════════════ 绘制 ══════════════ */
+function rect(x,y,w,h,c){
+  ctx.fillStyle = c;
+  ctx.fillRect(x|0, y|0, Math.max(1,Math.round(w)), Math.max(1,Math.round(h)));
+}
+
+/* 天空渐变：启动时算好一条 1px 宽的渐变条，用 drawImage 拉伸（平滑且省性能） */
+let skyStrip = null;
+function buildSky(){
+  const h = GROUND_Y;
+  skyStrip = document.createElement('canvas');
+  skyStrip.width = 1;
+  skyStrip.height = h;
+  const g = skyStrip.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.00, '#1b2f4d');
+  grad.addColorStop(0.30, '#2e5170');
+  grad.addColorStop(0.52, '#4a7a94');
+  grad.addColorStop(0.72, '#7ba8b4');
+  grad.addColorStop(0.88, '#a9c8c4');
+  grad.addColorStop(1.00, '#cfe0cf');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 1, h);
+}
+
+function drawSky(){
+  if (skyStrip){
+    ctx.drawImage(skyStrip, 0, 0, 1, GROUND_Y, 0, 0, W, GROUND_Y);
+  } else {
+    rect(0,0,W,GROUND_Y,'#3a5f7d');
+  }
+
+  /* 黄昏渐变：跑久了天空慢慢转暖 */
+  if (skyWarmth > 0.01){
+    // 越往后越浓，最高 0.55
+    const t = Math.min(1, skyWarmth);
+    // 上层偏紫蓝，下层偏橙
+    const bandCount = 10;
+    for (let i = 0; i < bandCount; i++){
+      const k = i / (bandCount - 1);
+      const y0 = Math.floor(GROUND_Y * k);
+      const y1 = Math.floor(GROUND_Y * (k + 1/bandCount)) + 1;
+      // 底部最暖，顶部带一点暮紫
+      const warm = Math.pow(k, 1.5);
+      const r = 255, g_ = Math.round(150 * warm + 60), b = Math.round(90 * warm);
+      ctx.globalAlpha = t * (0.10 + warm * 0.20);
+      ctx.fillStyle = 'rgb(' + r + ',' + g_ + ',' + b + ')';
+      ctx.fillRect(0, y0, W, Math.max(1, y1 - y0));
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* 星星：闪烁 */
+  for (const s of stars){
+    const a = Math.max(0, 0.35 + 0.65*Math.sin(time*1.4 + s.ph));
+    const fade = Math.max(0, 1 - s.y/72);
+    if (fade <= 0.02 || a <= 0.01) continue;
+    ctx.globalAlpha = a * fade;
+    rect(s.x, s.y, s.s, s.s, '#eaf6ff');
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHills(){
+  const scroll = dist;
+  // 黄昏时远山也带一点暖调
+  const warm = Math.min(1, skyWarmth) * 0.5;
+  for (const h of hills){
+    const off = (scroll * h.par) % (W*2);
+    ctx.fillStyle = warm > 0.02 ? mixHex(h.col, '#6b4a52', warm) : h.col;
+    // 逐列填（内部分辨率小，320 列完全够）
+    for (let x=0; x<W; x++){
+      const idx = Math.floor((x + off) % (W*2));
+      const hh = h.pts[idx];
+      ctx.fillRect(x, (h.baseY - hh)|0, 1, (H - (h.baseY - hh))|0);
+    }
+  }
+}
+
+/* 颜色混合工具：a 向 b 混 t */
+function mixHex(a, b, t){
+  const pa = [parseInt(a.slice(1,3),16), parseInt(a.slice(3,5),16), parseInt(a.slice(5,7),16)];
+  const pb = [parseInt(b.slice(1,3),16), parseInt(b.slice(3,5),16), parseInt(b.slice(5,7),16)];
+  const m = pa.map((v,i)=> Math.round(v + (pb[i]-v)*t));
+  return 'rgb(' + m[0] + ',' + m[1] + ',' + m[2] + ')';
+}
+
+function drawClouds(){
+  for (const c of clouds){
+    const wi = 18*c.s, hi = 7*c.s;
+    const x = c.x, y = c.y;
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = '#e8f6fa';
+    // 用椭圆形像素块拼
+    ctx.beginPath();
+    ctx.ellipse(x+wi*0.5, y+hi*0.55, wi*0.5, hi*0.45, 0, 0, 6.2832); ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(x+wi*0.42, y+hi*0.25, wi*0.28, hi*0.55, 0, 0, 6.2832); ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(x+wi*0.68, y+hi*0.35, wi*0.25, hi*0.45, 0, 0, 6.2832); ctx.fill();
+    // 底部阴影
+    ctx.globalAlpha = 0.55;
+    ctx.fillStyle = '#cfe4ec';
+    ctx.beginPath();
+    ctx.ellipse(x+wi*0.5, y+hi*0.78, wi*0.4, hi*0.22, 0, 0, 6.2832); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawGround(){
+  const warm = Math.min(1, skyWarmth) * 0.42;
+  const cBase = warm > 0.02 ? mixHex('#3f7a58', '#6a6b3a', warm) : '#3f7a58';
+  const cTop  = warm > 0.02 ? mixHex('#7fd39c', '#c9c07a', warm) : '#7fd39c';
+  const cEdge = warm > 0.02 ? mixHex('#57a878', '#8d8a52', warm) : '#57a878';
+  rect(0, GROUND_Y, W, H-GROUND_Y, cBase);
+  rect(0, GROUND_Y, W, 2, cTop);
+  rect(0, GROUND_Y+2, W, 1, cEdge);
+
+  /* 草叶（随地面滚动） */
+  const off = dist % 7;
+  for (let x = -7; x < W+7; x += 7){
+    const bx = x - off;
+    const hh = 3 + (Math.abs(Math.floor((x+dist)/7)) % 3);
+    rect(bx, GROUND_Y-hh, 1, hh, '#8fdcaa');
+  }
+  /* 土壤竖纹 */
+  const off2 = dist % 24;
+  for (let x = -24; x < W+24; x += 24){
+    rect(x - off2, GROUND_Y+8, 2, H-GROUND_Y-8, '#356b4c');
+  }
+}
+
+/* 石块：不规则多边形（用路径） */
+function drawRock(o){
+  const x = o.x, y = o.y, w = o.w, h = o.h;
+  const s = o.seed || 0;
+  const j = (k) => Math.sin(s + k*2.3) * 0.06;
+  ctx.beginPath();
+  ctx.moveTo(x, y+h);
+  ctx.lineTo(x + w*(0.08+j(1)), y + h*0.25);
+  ctx.lineTo(x + w*0.35, y);
+  ctx.lineTo(x + w*(0.8+j(2)), y + h*0.10);
+  ctx.lineTo(x + w, y + h*0.5);
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fillStyle = '#5a4a6b';
+  ctx.fill();
+
+  // 亮面
+  ctx.beginPath();
+  ctx.moveTo(x + w*0.08, y + h*0.25);
+  ctx.lineTo(x + w*0.35, y);
+  ctx.lineTo(x + w*0.8, y + h*0.10);
+  ctx.lineTo(x + w*0.55, y + h*0.35);
+  ctx.closePath();
+  ctx.fillStyle = '#8674a0';
+  ctx.fill();
+
+  // 暗面
+  ctx.beginPath();
+  ctx.moveTo(x, y+h);
+  ctx.lineTo(x + w*0.10, y + h*0.62);
+  ctx.lineTo(x + w*0.45, y + h*0.80);
+  ctx.lineTo(x + w, y + h*0.72);
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fillStyle = '#42354f';
+  ctx.fill();
+
+  // 高光点
+  rect(x + w*0.30, y + h*0.40, Math.max(1,w*0.12), Math.max(1,h*0.06), '#9d8cb5');
+}
+
+function drawOrb(o){
+  const a = 0.55 + 0.45*Math.sin(time*6 + o.ph);
+  const cx = o.x + 2.5, cy = o.y + 2.5;
+  ctx.globalAlpha = a*0.5;
+  rect(cx-3, cy-3, 6, 6, '#ffd977');
+  ctx.globalAlpha = a;
+  rect(cx-2, cy-2, 4, 4, '#ffe98a');
+  rect(cx-1, cy-1, 2, 2, '#fffdf0');
+  ctx.globalAlpha = 1;
+}
+
+function drawObstacles(){
+  for (const o of obstacles){
+    if (o.dead) continue;
+    if (o.type === 'rock') drawRock(o);
+    else if (o.type === 'orb') drawOrb(o);
+  }
+}
+
+function drawPlayer(){
+  /* 拖尾光尘 */
+  for (const t of player.trail){
+    ctx.globalAlpha = t.life * 0.5;
+    rect(t.x, t.y, t.size, t.size, t.life > 0.5 ? '#ffd977' : '#ff9a3c');
+  }
+  ctx.globalAlpha = 1;
+
+  /* ── 跑动节奏：着地时按步频上下颠动 ── */
+  let runBob = 0;
+  if (state === ST.PLAY && player.onGround){
+    const cadence = 9 + speed * 1.9;
+    runBob = -Math.abs(Math.sin(time * cadence)) * 2.6;
+  }
+
+  // 待机时角色轻轻呼吸浮动
+  const idleBob = state === ST.READY ? Math.sin(time*2.2) * 1.6 : 0;
+
+  // 最终纵向缩放 = 弹簧值 × 跑动微起伏；横向做体积补偿
+  const sy = player.scaleY;
+  const sx = 1 / Math.sqrt(sy);          // 压扁时变宽、拉长时变窄
+  const dhFinal = player.h * sy;
+  const dwFinal = player.w * sx;
+  const dxFinal = player.x - (dwFinal - player.w)/2;
+  // 脚底对齐地面（压扁/拉长都从脚底开始）
+  const dy = player.y + (player.h - dhFinal) + idleBob + runBob;
+
+  /* 柔和椭圆影子 */
+  const airH = Math.max(0, GROUND_Y - (player.y + player.h));
+  const shadowA = Math.max(0, 0.34 - airH/170);
+  if (shadowA > 0.02){
+    ctx.globalAlpha = shadowA;
+    ctx.fillStyle = '#12301f';
+    ctx.beginPath();
+    const sw = player.w * (0.62 + Math.min(0.35, airH/240));
+    ctx.ellipse(bodyCX(), GROUND_Y + 1, sw*0.55, 2.6, 0, 0, 6.2832);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  /* 角色光晕：紧贴角色的一圈柔光，不遮挡本体 */
+  if (state === ST.PLAY || state === ST.READY){
+    const pulse = 0.5 + 0.5*Math.sin(time*4);
+    const cxp = dxFinal + dwFinal*BODY_CX_RATIO, cyp = dy + dhFinal*0.5;
+    const rr = dwFinal * 0.92;
+    const grd = ctx.createRadialGradient(cxp, cyp, 0, cxp, cyp, rr);
+    const a0 = (0.10 + 0.04*pulse).toFixed(3);
+    grd.addColorStop(0, 'rgba(255,216,138,' + a0 + ')');
+    grd.addColorStop(0.45, 'rgba(255,200,120,0.035)');
+    grd.addColorStop(1, 'rgba(255,190,110,0)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.arc(cxp, cyp, rr, 0, 6.2832);
+    ctx.fill();
+  }
+
+  if (state === ST.OVER) ctx.globalAlpha = 0.45;
+
+  if (heroReady){
+    ctx.drawImage(hero, dxFinal, dy, dwFinal, dhFinal);
+  } else {
+    rect(dxFinal, dy, dwFinal, dhFinal, '#e0884f');
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles(){
+  for (const p of particles){
+    if (p.life <= 0) continue;
+    ctx.globalAlpha = Math.min(1, p.life);
+    rect(p.x, p.y, p.size, p.size, p.col);
+  }
+  ctx.globalAlpha = 1;
+
+  /* 吃光点的扩散光环 */
+  for (const r of rings){
+    ctx.globalAlpha = Math.max(0, r.life) * 0.6;
+    ctx.strokeStyle = r.color || (r.life > 0.55 ? '#fffdf0' : '#ffd977');
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(r.x, r.y, r.r, 0, 6.2832);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  /* +5 飘字 */
+  for (const u of popups){
+    if (u.life <= 0) continue;
+    ctx.globalAlpha = Math.min(1, u.life * 1.3);
+    text(u.text, u.x, u.y, 7, '#ffe98a', 'center');
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* 危险时的屏幕边缘红晕 */
+function drawDangerGlow(){
+  if (dangerGlow < 0.03) return;
+  const a = dangerGlow * (0.22 + 0.10 * Math.sin(time * 14));
+  const thick = 10;
+  // 上下左右四条渐隐色带（用多层矩形模拟渐变）
+  for (let i = 0; i < thick; i++){
+    const k = 1 - i / thick;
+    ctx.globalAlpha = a * k * k;
+    ctx.fillStyle = '#ff5a3c';
+    ctx.fillRect(0, i, W, 1);                 // 上
+    ctx.fillRect(0, H-1-i, W, 1);             // 下
+    ctx.fillRect(i, 0, 1, H);                 // 左
+    ctx.fillRect(W-1-i, 0, 1, H);             // 右
+  }
+  ctx.globalAlpha = 1;
+}
+
+/* ══════════════ UI ══════════════ */
+function text(str, x, y, size, color, align){
+  ctx.font = 'bold ' + size + 'px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = 'rgba(4,12,20,0.9)';
+  ctx.fillText(str, x+1, y+1.5);
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+  ctx.textAlign = 'left';
+}
+
+function panel(x, y, w, h){
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = '#0b1a26';
+  ctx.fillRect(x, y, w, h);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = '#4a7f8f';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x+0.5, y+0.5, w-1, h-1);
+  // 四角装饰
+  ctx.fillStyle = '#7fd39c';
+  ctx.fillRect(x, y, 5, 1); ctx.fillRect(x, y, 1, 5);
+  ctx.fillRect(x+w-5, y, 5, 1); ctx.fillRect(x+w-1, y, 1, 5);
+  ctx.fillRect(x, y+h-1, 5, 1); ctx.fillRect(x, y+h-5, 1, 5);
+  ctx.fillRect(x+w-5, y+h-1, 5, 1); ctx.fillRect(x+w-1, y+h-5, 1, 5);
+}
+
+function drawUI(){
+  if (state === ST.READY){
+    ctx.globalAlpha = 0.45;
+    ctx.fillStyle = '#08131f';
+    ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha = 1;
+
+    const bob = Math.sin(time*1.8)*2;
+
+    // 标题：大一点，四个字更舒展
+    text('努 努 跑 酷', W/2+2, 32+bob+2, 24, '#5d3813', 'center');
+    text('努 努 跑 酷', W/2+1, 32+bob+1, 24, '#7a4d1f', 'center');
+    text('努 努 跑 酷', W/2,   32+bob,   24, '#ffe9a8', 'center');
+
+    // 副标题
+    text('· N U N U   R U N ·', W/2, 64+bob, 7, '#8fd7c8', 'center');
+
+    // 分隔装饰线（放在副标题下方）
+    ctx.globalAlpha = 0.45;
+    rect(W/2-52, 84, 44, 1, '#4a7f8f');
+    rect(W/2+8, 84, 44, 1, '#4a7f8f');
+    ctx.globalAlpha = 1;
+    rect(W/2-2, 82, 4, 4, '#7fd39c');
+
+    if (Math.sin(time*4.5) > -0.35){
+      text('空格 / 点屏幕   开 始', W/2, 96, 9, '#d8f4ff', 'center');
+    }
+    text('跳过石块 · 收集光点', W/2, 114, 7, '#7fa8bd', 'center');
+    text('点右上角小喇叭可静音', W/2, 126, 6, '#5d7f92', 'center');
+
+    if (best > 0){
+      text('最高分  ' + best, W/2, 132, 8, '#ffd977', 'center');
+    }
+
+    // 主角展示（带呼吸浮动）
+    return;
+  }
+
+  /* 分数 */
+  text(String(score).padStart(4,'0'), 7, 6, 13, '#fff6d5');
+  text('BEST ' + best, W-7, 7, 7, '#9fc3d4', 'right');
+
+  /* 静音按钮（右上角下方的小喇叭） */
+  const mx = W - 16, my = 22;
+  const muted = Sfx.isMuted();
+  ctx.globalAlpha = 0.75;
+  rect(mx-1, my-1, 15, 12, 'rgba(10,26,38,0.75)');
+  ctx.globalAlpha = 1;
+  // 喇叭本体
+  rect(mx+1, my+4, 3, 4, muted ? '#6f8b99' : '#9fc3d4');
+  rect(mx+4, my+2, 2, 8, muted ? '#6f8b99' : '#9fc3d4');
+  if (muted){
+    // 叉号
+    rect(mx+8, my+3, 1, 6, '#e08080');
+    rect(mx+9, my+4, 1, 4, '#e08080');
+    rect(mx+10, my+5, 1, 2, '#e08080');
+    rect(mx+10, my+3, 1, 2, '#e08080');
+    rect(mx+10, my+7, 1, 2, '#e08080');
+  } else {
+    // 声波
+    rect(mx+8, my+4, 1, 4, '#9fc3d4');
+    rect(mx+10, my+3, 1, 6, '#9fc3d4');
+  }
+  muteBtn = { x: mx-1, y: my-1, w: 15, h: 12 };
+
+  /* 速度条：挪到左上角分数下方 */
+  const sp = Math.max(0, Math.min(1, (speed-BASE_SPEED)/(MAX_SPEED-BASE_SPEED)));
+  rect(7, 24, 40, 3, 'rgba(10,26,38,0.8)');
+  rect(7, 24, 40*sp, 3, '#ffb347');
+
+  if (state === ST.OVER){
+    ctx.globalAlpha = 0.58;
+    ctx.fillStyle = '#08131f';
+    ctx.fillRect(0,0,W,H);
+    ctx.globalAlpha = 1;
+
+    const bx = W/2 - 66, by = 38, bw = 132, bh = 88;
+    panel(bx, by, bw, bh);
+
+    text('旅 途 结 束', W/2, by+11, 11, '#ffd0a0', 'center');
+    text(String(score), W/2, by+30, 20, '#fff6d5', 'center');
+    text('分', W/2+ (String(score).length*6), by+37, 7, '#9fc3d4', 'left');
+
+    const isNew = score >= best && score > 0;
+    if (isNew && Math.sin(time*8) > -0.2){
+      text('★ 新 纪 录 ★', W/2, by+56, 8, '#ffe98a', 'center');
+    } else {
+      text('最高 ' + best, W/2, by+56, 8, '#8fd7c8', 'center');
+    }
+
+    if (time - overTime > 0.5 && Math.sin(time*4.5) > -0.35){
+      text('点屏幕 再 来 一 次', W/2, by+bh+10, 8, '#d8f4ff', 'center');
+    }
+  }
+}
+
+/* ══════════════ 渲染 ══════════════ */
+function render(){
+  ctx.save();
+  if (shake > 0.3){
+    ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
+  }
+
+  drawSky();
+  drawHills();
+  drawClouds();
+  drawGround();
+  drawObstacles();
+  drawPlayer();
+  drawParticles();
+
+  ctx.restore();
+  // 危险红晕不跟着震动，贴屏幕边
+  if (state === ST.PLAY) drawDangerGlow();
+  drawUI();
+}
+
+/* ══════════════ 主循环（固定步长） ══════════════ */
+function loop(now){
+  if (last === null || !isFinite(last)) last = now;
+  let dt = (now - last) / 1000;
+  last = now;
+  if (!isFinite(dt) || dt < 0) dt = 0;
+  if (dt > 0.1) dt = 0.1;
+
+  acc += dt;
+  let guard = 0;
+  while (acc >= STEP && guard++ < 6){
+    update(STEP);
+    acc -= STEP;
+  }
+  if (acc > STEP*6) acc = 0;
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+/* ══════════════ 启动 ══════════════ */
+buildSky();
+initClouds();
+initStars();
+initHills();
+resize();
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => setTimeout(resize, 120));
+reset();
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
