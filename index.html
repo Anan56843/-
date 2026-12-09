@@ -41,18 +41,25 @@
 "use strict";
 
 /* ══════════════ 核心参数 ══════════════ */
-const W = 320, H = 180;          // 内部分辨率
+const W = 320, H = 180;          // 逻辑分辨率（游戏坐标仍用这套，写起来清爽）
+const SS = 2;                    // 超采样倍数：实际画布 640×360，像素更细但仍是硬的
 const GROUND_Y = H - 22;          // 地面线
 const GRAV = 0.58;
 const JUMP_V = -9.2;          // 跳得更高，滞空更久，容错更好
 const BASE_SPEED = 2.1;
 const MAX_SPEED = 5.6;
+/* ── 结局：满级后狂飙 → 1800 分撞上灰色巨石 ── */
+const FINAL_SCORE = 1500;        // 触发结局的分数
+const FINAL_SPEED = 19.0;        // 满级后最终冲到的速度（越跑越快）
+const MAX_SPEED_BOOSTED = 19.0;  // 加速阶段的速度上限
+const BOOST_START_SCORE = 400;   // 大约满级时的分数，从这里开始明显加速
 const STEP = 1/60;
 
 const cv = document.getElementById('cv');
 const ctx = cv.getContext('2d', { alpha: false });
 ctx.imageSmoothingEnabled = false;
-cv.width = W; cv.height = H;
+cv.width = W * SS; cv.height = H * SS;
+ctx.setTransform(SS, 0, 0, SS, 0, 0);   // 一次设好，后续都用 320×180 的逻辑坐标画
 
 /* 自适应缩放 */
 function resize(){
@@ -60,9 +67,7 @@ function resize(){
   let s = Math.min(vw / W, vh / H);
   // 留一点边距
   s = s * 0.96;
-  // 优先整数倍以获得最锐利的像素
-  const si = Math.floor(s);
-  if (si >= 2 && si / s > 0.82) s = si;
+  // CSS 尺寸给整数像素，避免浏览器插值把方块抹糊
   cv.style.width  = Math.round(W * s) + 'px';
   cv.style.height = Math.round(H * s) + 'px';
 }
@@ -94,8 +99,56 @@ let score = 0, best = 0, dist = 0, speed = BASE_SPEED;
 let obstacles = [], particles = [], clouds = [], stars = [], hills = [];
 let rings = [], popups = [];      // 吃光点的光环、飘字
 let dangerGlow = 0;                // 危险提示强度
-let skyWarmth = 0;                 // 天空暖度 0~1（跑得越久越暖）
-let muteBtn = null;                // 静音按钮命中区（内部分辨率坐标）
+let skyPhase = 0;                   // 天空阶段进度 0~3：0清晨 1中午 2晚霞 3入夜
+let muteBtn = null;                // 声音按钮命中区（内部分辨率坐标）
+let bgmArmed = false;              // 标题画面是否已经起过音乐
+/* ── 暂停 ── */
+let paused = false;                // 是否处于暂停
+let pauseBtn = null;               // 暂停按钮命中区
+let pauseMenuBtns = [];            // 暂停面板里三个按钮的命中区：继续 / 重开 / 菜单
+let pauseAnim = 0;                 // 暂停面板淡入进度 0~1
+let cracks = null;                 // 开局落地砸出的地面裂纹 { x, life, lines[] }
+let introDrop = false;             // 开局是否还在下落登场中
+let introGravScale = 1;            // 开局跳跃的重力系数（<1 表示更慢更飘）
+/* 吃光点长大：growth 是当前倍率（1 ~ 1.5），只影响绘制，不影响碰撞 */
+let growth = 1;
+let growthStep = 0;                // 已经到达的 0.1 台阶数（0~5）
+let growthFlash = 0;               // 升级闪光强度 0~1，逐帧衰减
+let shards = [];                   // 被踩碎/撞碎的石块碎片
+const SMASH_STOMP_LV = 3;          // 达到第 3 级（×1.3）可以踩碎石头
+const SMASH_DASH_LV  = 5;          // 达到第 5 级（×1.5）可以跑着撞碎石头
+const GROWTH_MAX = 1.5;
+/* 阶梯式升级节奏：第 1 级最容易（50 个），第 2 级 75 个，之后每级 100 个
+   —— 每一级固定涨 0.1 倍，所以每个光点涨多少 = 0.1 / 该级所需光点数 */
+const GROWTH_NEED = [40, 50, 70, 70, 70];      // 升到 ×1.1 / ×1.2 / ×1.3 / ×1.4 / ×1.5 各需多少个光点
+/* 关键等级登场时喊的一句话（键 = 台阶数 1~5）
+   只在和能力相关的等级播报，避免每次都刷屏 */
+const GROWTH_TAUNTS = {
+  3: '×1.3  “我可以踩碎石块了”',
+  5: '×1.5  “我现在无坚不摧！”'
+};
+let levelBanner = null;            // 关键等级的大字横幅 { text, life }
+
+/* ── 结局流程状态 ── */
+let finalPhase = 'none';           // none / spawn（巨石出现） / slowmo（慢放） / fly（被撞飞）
+let finalRock = null;              // 灰色巨石对象
+let finalTimer = 0;                // 结局阶段计时
+let slowmoScale = 1;               // 当前时间流速（慢放时 < 1）
+let camX = 0, camY = 0;            // 镜头偏移（被撞飞时跟着角色走）
+let camHoldX = null;               // 悬停段锁定的镜头位置
+let camZoom = 1, camZoomTarget = 1; // 镜头缩放（>1 放大，做出张力）
+let GPAD = 0;                      // 背景向外多铺出去的量（镜头活动时 > 0）
+let camZoomHold = 1;               // 悬停段锁定的缩放值
+let windupDone = false;            // 飞出前的蓄力音效是否已播
+let sfxResumeDone = false;         // 「恢复原速」音效是否已播
+let sfxHoverDone = false;          // 「悬停欣赏」音效是否已播
+let flyVX = 0, flyVY = 0, flyRot = 0, flyRotV = 0;   // 飞出参数
+let flyTrail = [];                 // 飞出时的拖尾
+let finaleCleared = false;         // 是否走的是结局（用专属结束画面）
+function growthPerOrb(){
+  const need = GROWTH_NEED[Math.min(growthStep, GROWTH_NEED.length - 1)];
+  return 0.1 / need;
+}
 
 const player = {
   x: 50, y: 0, vy: 0, w: HERO_W, h: HERO_H,
@@ -111,8 +164,13 @@ try { best = parseInt(localStorage.getItem('nunu_best') || '0', 10) || 0; } catc
 const Sfx = (() => {
   let ac = null;
   let master = null;
+  let sfxBus = null;        // 音效总线，单独调音量
   let muted = false;
   let ready = false;
+
+  /* 音量用固定值（滑条已移除）；静音开关统一控制 master */
+  const volSfx = 0.8;
+  const volBgm = 0.7;
 
   function init(){
     if (ready) return true;
@@ -123,6 +181,10 @@ const Sfx = (() => {
       master = ac.createGain();
       master.gain.value = 0.72;
       master.connect(ac.destination);
+      // 音效走独立总线，音乐直接用 bgmGain 自己的音量
+      sfxBus = ac.createGain();
+      sfxBus.gain.value = volSfx;
+      sfxBus.connect(master);
       ready = true;
       return true;
     } catch(e){ return false; }
@@ -149,7 +211,7 @@ const Sfx = (() => {
     g.gain.setValueAtTime(0.0001, t0);
     g.gain.exponentialRampToValueAtTime(vol || 0.18, t0 + 0.008);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    osc.connect(g); g.connect(master);
+    osc.connect(g); g.connect(sfxBus || master);
     osc.start(t0);
     osc.stop(t0 + dur + 0.02);
   }
@@ -175,8 +237,288 @@ const Sfx = (() => {
     const g = ac.createGain();
     g.gain.setValueAtTime(vol || 0.2, t0);
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-    src.connect(f); f.connect(g); g.connect(master);
+    src.connect(f); f.connect(g); g.connect(sfxBus || master);
     src.start(t0);
+  }
+
+  /* ── 背景音乐：实时合成的轻快循环 ──────────────────
+     音量压得比较低（bgmVol 0.13 左右），只做氛围，
+     不抢跳跃、吃光点这些"前景音"。
+     bgm 自己单独一条 Gain，方便淡入淡出，
+     静音开关只关 master，bgm 也跟着一起静。 */
+  let bgmGain = null;
+  let bgmOn = false;
+  let bgmStep = 0;          // 第几个十六分音符
+  let bgmNext = 0;          // 下一个音符的计划时间
+  let bgmTimer = null;
+  let bgmVol = 0;           // 当前实际音量（0~1，做淡变用）
+  let bgmVolTarget = 0;
+  let bgmLevel = 1;         // 等级 1~1.5，影响音高
+  let bgmSpeed = 1;         // 速度 1~2.2，影响 BPM 与音量
+  let bgmPhase = 0;         // 天空阶段 0~3，入夜后换成安静的和弦
+  let bgmMood = 0;          // 结局时压低音乐
+
+    function bgmEnsure(){
+    if (!ready) return false;
+    if (!bgmGain){
+      bgmGain = ac.createGain();
+      bgmGain.gain.value = 0.0001;
+      try { bgmGain.connect(master); } catch(e){ bgmGain = null; return false; }
+    }
+    return true;
+  }
+
+  /* ── 16-bit 音色（SNES / 世嘉时期那种温暖饱满的采样味）──
+     做法：每个音符叠三层
+       ① 三角波（triangle）—— 主体，音色圆润
+       ② 略微失谐的正弦（detune 3 音分）—— 制造厚度和"活"的感觉
+       ③ 很轻的高八度正弦（起音时亮一下，迅速衰减）—— 采样味的光泽
+     包络也是 16-bit 那种"软起音 + 缓释放"，不再是芯片音的硬切断。 */
+  function bgmNote(freq, dur, vol, t0, type){
+    const peak = Math.max(0.0002, vol);
+
+    /* ── 主层：三角波，柔和的钟琴/长笛质感 ── */
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    const lp = ac.createBiquadFilter();
+    const isBass = (type === 'bass');
+    const isPad  = (type === 'pad');
+
+    lp.type = 'lowpass';
+    // 软滤波：起音时稍亮，随后收暖，16-bit 典型的圆润感
+    lp.Q.setValueAtTime(isBass ? 0.6 : 1.1, t0);
+    lp.frequency.setValueAtTime(isBass ? 1400 : (isPad ? 1800 : 3800), t0);
+    lp.frequency.exponentialRampToValueAtTime(isBass ? 500 : (isPad ? 900 : 1600), t0 + dur);
+
+    osc.type = isBass ? 'sine' : 'triangle';
+    osc.frequency.setValueAtTime(freq, t0);
+
+    // 软起音 12ms → 缓慢释放（16-bit 的"有呼吸"的衰减）
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(peak, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(peak * 0.55, t0 + dur * 0.45);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+
+    osc.connect(g); g.connect(lp); lp.connect(bgmGain);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.04);
+
+    /* ── 第二层：轻微失谐的正弦，做厚度（低音不加，避免糊） ── */
+    if (!isBass){
+      const o2 = ac.createOscillator();
+      const g2 = ac.createGain();
+      o2.type = 'sine';
+      // 往上失谐 4 音分，和主层形成极慢的拍频 → 有"合唱"的宽度
+      o2.frequency.setValueAtTime(freq * Math.pow(2, 4 / 1200), t0);
+      g2.gain.setValueAtTime(0.0001, t0);
+      g2.gain.exponentialRampToValueAtTime(peak * 0.45, t0 + 0.018);
+      g2.gain.exponentialRampToValueAtTime(0.0001, t0 + dur * 0.9);
+      o2.connect(g2); g2.connect(lp);
+      o2.start(t0);
+      o2.stop(t0 + dur + 0.04);
+    }
+
+    /* ── 第三层：高八度的"起音亮片"，只亮一下，制造采样质感 ── */
+    if (!isBass && !isPad){
+      const o3 = ac.createOscillator();
+      const g3 = ac.createGain();
+      o3.type = 'sine';
+      o3.frequency.setValueAtTime(freq * 2, t0);
+      const shineDur = Math.min(dur, 0.14);
+      g3.gain.setValueAtTime(0.0001, t0);
+      g3.gain.exponentialRampToValueAtTime(peak * 0.30, t0 + 0.006);
+      g3.gain.exponentialRampToValueAtTime(0.0001, t0 + shineDur);
+      o3.connect(g3); g3.connect(bgmGain);
+      o3.start(t0);
+      o3.stop(t0 + shineDur + 0.03);
+    }
+  }
+
+  /* 底鼓/沙锤这类轻打击，给一点律动但不吵 */
+  function bgmKick(t0, vol){
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(96, t0);
+    osc.frequency.exponentialRampToValueAtTime(44, t0 + 0.16);
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.20);
+    osc.connect(g); g.connect(bgmGain);
+    osc.start(t0);
+    osc.stop(t0 + 0.22);
+  }
+
+  /* ══════════ 《康康舞曲》8-bit 版 ══════════
+     奥芬巴赫《地狱中的奥菲欧》"地狱加洛普"主题，
+     也是大家最熟的那段"当当当当 当当当当"。
+     D 大调：D E F# G A B C#  → 相对音级 0 2 4 5 7 9 11 */
+
+  /* 主歌主题（26 拍），全部用八分音符计长：
+     度数是相对 D4 的音级，-1 = 低八度的 D，
+     每句末尾都有标志性的"顿、顿"上行跳。 */
+  const CANCAN_A = [
+    // 第一句
+    [7,1],[7,1],[7,1],[7,1],   // A A A A
+    [9,2],[7,2],               // B A
+    [4,1],[4,1],[4,1],[4,1],   // F# F# F# F#
+    [5,2],[4,2],               // G F#
+    // 往上冲
+    [7,1],[9,1],[11,1],[12,1], // A B C#' D'
+    [9,2],[7,2],               // B A
+    [4,1],[5,1],[7,1],[9,1],   // F# G A B
+    [11,4]                     // C#'
+  ];
+
+  /* 副歌 / 呼应句（那种"当当当当当，当当"） */
+  const CANCAN_B = [
+    [12,1],[12,1],[12,1],[12,1],  // D' D' D' D'
+    [11,1],[11,1],[11,1],[11,1],  // C#'
+    [9,1],[9,1],[9,1],[9,1],      // B
+    [7,2],[9,2],                  // A B
+    [11,1],[11,1],[11,1],[11,1],  // C#'
+    [9,2],[7,2],                  // B A
+    [4,1],[7,1],[9,1],[11,1],     // F# A B C#'
+    [12,4]                        // D'
+  ];
+
+  /* 把主题串起来，循环播放 */
+  const SONG = [CANCAN_A, CANCAN_B];
+
+  /* 每段的伴奏和弦（每 4 个八分音符 = 半小节换一次） */
+  const SONG_CHORDS = [
+    [0, 0, 5, 5, 0, 0, 7, 7],      // D  D  A  A  D  D  C  C
+    [0, 7, 0, 0, 7, 7, 0, 0]       // D  C  D  D  A  A  D  D
+  ];
+
+  let songPtr = { part: 0, idx: 0, left: 0 };   // 当前唱到第几段的第几个音
+  let melodyStep = 0;                            // 旋律用掉的八分音符计数
+
+  function resetSong(){
+    songPtr = { part: 0, idx: 0, left: 0 };
+    melodyStep = 0;
+  }
+
+  /* 取下一个旋律音 */
+  function nextSongNote(){
+    const line = SONG[songPtr.part % SONG.length];
+    const item = line[songPtr.idx % line.length];
+    if (songPtr.left === 0) songPtr.left = item[1];
+    const len = songPtr.left;
+    songPtr.left = 0;
+    songPtr.idx++;
+    if (songPtr.idx >= line.length){
+      songPtr.idx = 0;
+      songPtr.part = (songPtr.part + 1) % SONG.length;
+    }
+    return { deg: item[0], len: len };
+  }
+
+  function scheduleBgm(){
+    if (!bgmEnsure()) return;
+    /* 节奏放慢：以四分音符为一拍
+       基础 96 BPM（比之前的 162 慢了一大截），冲刺时最多 128 BPM
+       —— 慢但仍然有活气，不会拖成催眠曲 */
+    const bpm = 96 + bgmSpeed * 16;                // 96 → 131 BPM
+    const beatDur = 60 / bpm;
+    const stepDur = beatDur / 2;                   // 八分音符
+    // 提前 0.3 秒排音符
+    while (bgmNext < ac.currentTime + 0.3){
+      const t = bgmNext;
+      const base = 293.66 * Math.pow(2, (bgmLevel - 1) * 0.04);  // D4 起，满级微升
+      const semis = (n) => Math.pow(2, n / 12);
+
+      /* ① 低音：改成每拍一个的"长音铺底"（不再是每半拍的跳音），
+            16-bit 的低音是饱满的、能托住旋律的 */
+      if (melodyStep % 2 === 0){
+        const i = melodyStep % 8;
+        const chordRoot = SONG_CHORDS[Math.floor(melodyStep / 8) % SONG_CHORDS.length][i];
+        bgmNote(base * semis(chordRoot - 24) * 2, beatDur * 1.75, 0.20, t, 'bass');
+      }
+
+      /* ② 中声部：每半小节（2 拍）一层柔和的五度和弦垫，
+            把空间填满、听着更"厚"，但完全不抢旋律 */
+      if (melodyStep % 4 === 0){
+        const bar = Math.floor(melodyStep / 8) % SONG_CHORDS.length;
+        const root = SONG_CHORDS[bar][melodyStep % 8];
+        // 根音 + 五度，放在中音区
+        bgmNote(base * semis(root) , beatDur * 3.4, 0.055, t, 'pad');
+        bgmNote(base * semis(root + 7), beatDur * 3.4, 0.045, t + 0.01, 'pad');
+      }
+
+      /* ③ 主旋律：三角波 + 失谐双层，温暖悠长，音符之间留气口 */
+      {
+        const n = nextSongNote();
+        const freq = base * semis(n.deg) * 2;
+        // 只占音符长度的 78%，留出一点点间隙 → 不紧凑，有呼吸
+        const dur = stepDur * Math.max(1, n.len) * 0.78;
+        const vol = bgmPhase >= 2.5 ? 0.095 : 0.155;
+        bgmNote(freq, dur, vol, t, 'lead');
+      }
+
+      /* ④ 打击：只要每拍轻轻的底鼓，入夜后更稀 */
+      if (bgmPhase < 2.4){
+        if (melodyStep % 2 === 0) bgmKick(t, 0.075);
+        if (bgmSpeed > 1.6 && melodyStep % 4 === 1) bgmKick(t, 0.04);
+      } else {
+        if (melodyStep % 8 === 0) bgmKick(t, 0.05);
+      }
+
+      melodyStep++;
+      bgmNext += stepDur;
+    }
+  }
+
+  function bgmStart(){
+    if (!init() || !bgmEnsure()) return;
+    if (ac.state === 'suspended') ac.resume();
+    if (bgmOn) return;
+    bgmOn = true;
+    bgmStep = 0;
+    resetSong();
+    bgmNext = ac.currentTime + 0.08;
+    bgmVolTarget = 1;
+    if (bgmTimer) clearInterval(bgmTimer);
+    bgmTimer = setInterval(() => {
+      try { scheduleBgm(); } catch(e){}
+    }, 120);
+  }
+
+  function bgmStop(fade){
+    if (!bgmOn) return;
+    bgmOn = false;
+    bgmVolTarget = 0;
+    if (bgmTimer){ clearInterval(bgmTimer); bgmTimer = null; }
+    // 让尾巴自然收掉
+    if (bgmGain && ready){
+      try {
+        const t0 = ac.currentTime;
+        bgmGain.gain.cancelScheduledValues(t0);
+        bgmGain.gain.setValueAtTime(Math.max(0.0001, bgmGain.gain.value), t0);
+        bgmGain.gain.exponentialRampToValueAtTime(0.0001, t0 + (fade || 0.55));
+      } catch(e){}
+    }
+    bgmVol = 0;
+  }
+
+  /* 每帧由游戏调用：把速度、等级、天色、结局状态喂给音乐 */
+  function bgmUpdate(level, spd, phase, finaleMood){
+    bgmLevel = level || 1;
+    bgmSpeed = Math.max(1, Math.min(2.2, spd || 1));
+    bgmPhase = phase || 0;
+    bgmMood = finaleMood ? 1 : 0;
+    if (!bgmOn || !ready || !bgmGain) return;
+    // 基础音量：满级后稍微抬一点点，但仍明显低于音效
+    // 用户音量是主控：默认 0.7 时和之前的听感一致
+    const base = (0.20 + (bgmLevel - 1) * 0.14) * (volBgm * 1.43);
+    const moodMul = bgmMood ? 0.38 : 1;          // 结局时音乐退到背后
+    const target = base * bgmVolTarget * moodMul;
+    const t0 = ac.currentTime;
+    const cur = bgmGain.gain.value;
+    bgmGain.gain.cancelScheduledValues(t0);
+    bgmGain.gain.setValueAtTime(Math.max(0.0001, cur), t0);
+    // 用线性斜坡做平滑过渡，避免突然变大变小
+    bgmGain.gain.linearRampToValueAtTime(Math.max(0.0001, target), t0 + 0.25);
   }
 
   return {
@@ -187,6 +529,7 @@ const Sfx = (() => {
       if (master) master.gain.value = muted ? 0 : 0.72;
       return muted;
     },
+    bgmStart, bgmStop, bgmUpdate,
     /* 起跳：往上滑的"咻" */
     jump(){
       if (!init()) return;
@@ -198,6 +541,16 @@ const Sfx = (() => {
       if (!init()) return;
       tone(880, 0.06, 'sine', 0.16);
       tone(1320, 0.09, 'sine', 0.13, null, 0.05);
+    },
+    /* 长大一级：清脆上扬的三连音，越接近满级音越高 */
+    levelUp(step){
+      if (!init()) return;
+      const base = 560 + step * 90;          // 每次升级音高往上爬
+      tone(base,        0.07, 'triangle', 0.17);
+      tone(base * 1.25, 0.08, 'triangle', 0.15, null, 0.055);
+      tone(base * 1.5,  0.14, 'sine',     0.16, null, 0.115);
+      // 一点高频亮片，像闪光
+      tone(base * 2.6,  0.10, 'sine',     0.06, null, 0.06);
     },
     /* 落地：低频重击 + 碎石噪声，砸得越狠越震撼 */
     land(power){
@@ -248,6 +601,271 @@ const Sfx = (() => {
       nGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.30);
       nSrc.connect(nf); nf.connect(nGain); nGain.connect(master);
       nSrc.start(t0);
+    },
+    /* 石头碎裂：清脆的"喀" + 一串碎石散落
+       power：0.5 左右是踩碎，1.0 是满级撞碎（更响更沉） */
+    smash(power){
+      if (!init()) return;
+      const p = Math.min(1, Math.max(0.4, power || 0.6));
+      const t0 = now();
+
+      // 1) 崩裂的"喀啦"：高频脆响快速下滑
+      tone(1500 * p, 0.055, 'square',   0.15 * p, 520, 0);
+      tone(980  * p, 0.075, 'triangle', 0.19 * p, 300, 0.012);
+
+      // 2) 低频闷响：石头碎开那一下的重量
+      const thump = ac.createOscillator();
+      const tG = ac.createGain();
+      thump.type = 'sine';
+      thump.frequency.setValueAtTime(150 * p + 60, t0);
+      thump.frequency.exponentialRampToValueAtTime(42, t0 + 0.18);
+      tG.gain.setValueAtTime(0.0001, t0);
+      tG.gain.exponentialRampToValueAtTime(0.34 * p, t0 + 0.010);
+      tG.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.26);
+      thump.connect(tG); tG.connect(master);
+      thump.start(t0); thump.stop(t0 + 0.30);
+
+      // 3) 碎石哗啦散落：宽带噪声，尾部拖长一点
+      const len = Math.max(1, Math.floor(ac.sampleRate * 0.42));
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++){
+        const k = 1 - i / len;
+        // 前段密集、后段稀碎，像石块陆续落地
+        d[i] = (Math.random() * 2 - 1) * Math.pow(k, 1.35) * (0.6 + 0.4 * Math.random());
+      }
+      const nSrc = ac.createBufferSource();
+      nSrc.buffer = buf;
+      const nf = ac.createBiquadFilter();
+      nf.type = 'bandpass';
+      nf.frequency.setValueAtTime(3000, t0);
+      nf.frequency.exponentialRampToValueAtTime(700, t0 + 0.36);
+      nf.Q.value = 0.9;
+      const nG = ac.createGain();
+      nG.gain.setValueAtTime(0.30 * p, t0);
+      nG.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.40);
+      nSrc.connect(nf); nf.connect(nG); nG.connect(master);
+      nSrc.start(t0);
+
+      // 4) 满级撞碎：额外一个亮片，气势更足
+      if (p > 0.85){
+        tone(1900, 0.10, 'sine', 0.09, 900, 0.01);
+        noise(0.16, 0.10, 2200, 0.02);
+      }
+    },
+    /* 结局：撞上灰色巨石的巨响 —— 轰 + 耳鸣 + 玻璃碎 */
+    finale(){
+      if (!init()) return;
+      const t0 = now();
+
+      // 1) 极低频"轰"，胸口发闷
+      const boom = ac.createOscillator();
+      const bG = ac.createGain();
+      boom.type = 'sine';
+      boom.frequency.setValueAtTime(140, t0);
+      boom.frequency.exponentialRampToValueAtTime(28, t0 + 0.55);
+      bG.gain.setValueAtTime(0.0001, t0);
+      bG.gain.exponentialRampToValueAtTime(0.75, t0 + 0.015);
+      bG.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.75);
+      boom.connect(bG); bG.connect(master);
+      boom.start(t0); boom.stop(t0 + 0.80);
+
+      // 2) 中频"砰"
+      tone(420, 0.08, 'square', 0.30, 90, 0);
+      tone(260, 0.14, 'triangle', 0.26, 60, 0.02);
+
+      // 3) 玻璃碎裂般的噪声，尾巴拖长
+      const len = Math.max(1, Math.floor(ac.sampleRate * 0.85));
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++){
+        const k = 1 - i / len;
+        d[i] = (Math.random() * 2 - 1) * Math.pow(k, 1.1);
+      }
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const hp = ac.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.setValueAtTime(1600, t0);
+      hp.frequency.exponentialRampToValueAtTime(300, t0 + 0.7);
+      const nG = ac.createGain();
+      nG.gain.setValueAtTime(0.42, t0);
+      nG.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.80);
+      src.connect(hp); hp.connect(nG); nG.connect(master);
+      src.start(t0);
+
+      // 4) 耳鸣：一声拉长的高频，慢慢消失
+      const ring = ac.createOscillator();
+      const rG = ac.createGain();
+      ring.type = 'sine';
+      ring.frequency.setValueAtTime(3400, t0 + 0.05);
+      ring.frequency.linearRampToValueAtTime(2600, t0 + 1.2);
+      rG.gain.setValueAtTime(0.0001, t0 + 0.05);
+      rG.gain.exponentialRampToValueAtTime(0.10, t0 + 0.10);
+      rG.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.25);
+      ring.connect(rG); rG.connect(master);
+      ring.start(t0 + 0.05); ring.stop(t0 + 1.30);
+    },
+    /* 慢放：音调往下掉的一口气，暗示"要撞了" */
+    slowmo(){
+      if (!init()) return;
+      const t0 = now();
+      // 主音：一声下滑的"嗡"，像时间被拽住
+      const osc = ac.createOscillator();
+      const g = ac.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(620, t0);
+      osc.frequency.exponentialRampToValueAtTime(120, t0 + 0.55);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.13, t0 + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.60);
+      osc.connect(g); g.connect(master);
+      osc.start(t0); osc.stop(t0 + 0.62);
+
+      // 铺底：极低频渐强，制造"要来了"的压迫感
+      const low = ac.createOscillator();
+      const lg = ac.createGain();
+      low.type = 'sine';
+      low.frequency.setValueAtTime(42, t0);
+      low.frequency.linearRampToValueAtTime(58, t0 + 1.2);
+      lg.gain.setValueAtTime(0.0001, t0);
+      lg.gain.exponentialRampToValueAtTime(0.18, t0 + 0.9);
+      lg.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.35);
+      low.connect(lg); lg.connect(master);
+      low.start(t0); low.stop(t0 + 1.40);
+
+      // 一点金属性的高频，像刹车时的摩擦声
+      tone(2200, 0.35, 'sine', 0.028, 900, 0.10);
+    },
+    /* ① 撞上的瞬间：心脏骤停般的一声闷响 + 极低频震动 */
+    impactStop(){
+      if (!init()) return;
+      const t0 = now();
+      // 极低频"咚"，像被砸了一下胸口
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(90, t0);
+      o.frequency.exponentialRampToValueAtTime(26, t0 + 0.30);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.65, t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.42);
+      o.connect(g); g.connect(master);
+      o.start(t0); o.stop(t0 + 0.46);
+      // 一点高频"叮"，像耳鸣的起点
+      tone(2600, 0.12, 'sine', 0.055, 2100, 0.03);
+    },
+
+    /* ② 时间重新流动：一声由低到高的"嗡——"，像磁带被拉回原速 */
+    timeResume(){
+      if (!init()) return;
+      const t0 = now();
+      const o = ac.createOscillator();
+      const f = ac.createBiquadFilter();
+      const g = ac.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(48, t0);
+      o.frequency.exponentialRampToValueAtTime(210, t0 + 1.15);
+      f.type = 'lowpass';
+      f.frequency.setValueAtTime(240, t0);
+      f.frequency.exponentialRampToValueAtTime(1500, t0 + 1.1);
+      f.Q.value = 3.5;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.20, t0 + 0.15);
+      g.gain.exponentialRampToValueAtTime(0.09, t0 + 0.9);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.25);
+      o.connect(f); f.connect(g); g.connect(master);
+      o.start(t0); o.stop(t0 + 1.30);
+      // 一层柔和的铺底，让"时间流动"有厚度
+      tone(110, 0.9, 'sine', 0.06, 190, 0.05);
+    },
+
+    /* ③ 悬停欣赏：安静的风铃余韵，让玩家能"看清楚" */
+    hoverChime(){
+      if (!init()) return;
+      // 三个音依次轻轻落下，像时间凝固后的回响
+      tone(1320, 0.55, 'sine', 0.055);
+      tone(1760, 0.60, 'sine', 0.045, null, 0.22);
+      tone(2640, 0.70, 'sine', 0.032, null, 0.45);
+      // 极轻的低频铺底，衬出"悬在半空"的感觉
+      const t0 = now();
+      const o = ac.createOscillator();
+      const g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(58, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.10, t0 + 0.25);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 2.0);
+      o.connect(g); g.connect(master);
+      o.start(t0); o.stop(t0 + 2.05);
+    },
+
+    /* ④ 结局画面弹出：一段温柔的胜利小曲 */
+    finaleClear(){
+      if (!init()) return;
+      // 上行四音，明亮但不吵
+      tone(523, 0.16, 'sine', 0.13);            // C5
+      tone(659, 0.16, 'sine', 0.12, null, 0.14);  // E5
+      tone(784, 0.18, 'sine', 0.12, null, 0.28);  // G5
+      tone(1047, 0.55, 'sine', 0.13, null, 0.44); // C6
+      // 一层柔和的泛音，听起来更"圆满"
+      tone(1568, 0.50, 'sine', 0.045, null, 0.46);
+      tone(2093, 0.45, 'sine', 0.028, null, 0.50);
+      // 轻微的低音托底
+      tone(131, 0.7, 'triangle', 0.07, null, 0.44);
+    },
+
+    /* 飞出前的蓄力"嗖"：一声由低到高的风声 */
+    whoosh(){
+      if (!init()) return;
+      const t0 = now();
+      const len = Math.max(1, Math.floor(ac.sampleRate * 0.55));
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++){
+        const k = i / len;
+        d[i] = (Math.random() * 2 - 1) * Math.pow(k, 0.7) * (1 - k * 0.35);
+      }
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const bp = ac.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(380, t0);
+      bp.frequency.exponentialRampToValueAtTime(2600, t0 + 0.50);
+      bp.Q.value = 1.1;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.20, t0 + 0.30);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.55);
+      src.connect(bp); bp.connect(g); g.connect(master);
+      src.start(t0);
+      // 一点上滑的音调，像被弹射出去
+      tone(300, 0.22, 'sine', 0.10, 980, 0.02);
+
+      // 持续的风声：伴随整个飞出过程，越来越响又渐远
+      const len2 = Math.max(1, Math.floor(ac.sampleRate * 1.8));
+      const buf2 = ac.createBuffer(1, len2, ac.sampleRate);
+      const d2 = buf2.getChannelData(0);
+      for (let i = 0; i < len2; i++){
+        const k = i / len2;
+        // 前段渐强、后段渐弱，像风从耳边掠过
+        const env = k < 0.35 ? (k / 0.35) : (1 - (k - 0.35) / 0.65);
+        d2[i] = (Math.random() * 2 - 1) * Math.max(0, env) * 0.9;
+      }
+      const wind = ac.createBufferSource();
+      wind.buffer = buf2;
+      const wf = ac.createBiquadFilter();
+      wf.type = 'bandpass';
+      wf.frequency.setValueAtTime(700, t0 + 0.15);
+      wf.frequency.exponentialRampToValueAtTime(1900, t0 + 0.9);
+      wf.frequency.exponentialRampToValueAtTime(500, t0 + 1.8);
+      wf.Q.value = 0.7;
+      const wg = ac.createGain();
+      wg.gain.setValueAtTime(0.0001, t0 + 0.15);
+      wg.gain.exponentialRampToValueAtTime(0.16, t0 + 0.7);
+      wg.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.9);
+      wind.connect(wf); wf.connect(wg); wg.connect(master);
+      wind.start(t0 + 0.15);
     },
     /* 撞击结束：下滑的失败音 */
     over(){
@@ -312,10 +930,20 @@ function initHills(){
 
 function reset(){
   obstacles = []; particles = [];
-  rings = []; popups = []; dangerGlow = 0; skyWarmth = 0;
+  rings = []; popups = []; dangerGlow = 0; skyPhase = 0; cracks = null; introDrop = false; introGravScale = 1;
+  growth = 1; growthStep = 0; growthFlash = 0; shards = []; levelBanner = null;
+  // 结局流程复位
+  finalPhase = 'none'; finalRock = null; finalTimer = 0; slowmoScale = 1;
+  camX = 0; camY = 0; camHoldX = null; camZoom = 1; camZoomTarget = 1; camZoomHold = 1;
+  windupDone = false; sfxResumeDone = false; sfxHoverDone = false;
+  flyVX = 0; flyVY = 0; flyRot = 0; flyRotV = 0;
+  flyTrail = []; finaleCleared = false;
+  player.rot = 0;
   speed = BASE_SPEED; score = 0; dist = 0; shake = 0;
+  player.x = 50;                         // 被撞飞后 x 会跑到画面外，必须复位
   player.y = GROUND_Y - player.h;
   player.vy = 0; player.onGround = true; player.squash = 0;
+  player.invuln = 0;
   player.scaleY = 1; player.scaleVY = 0;
   player.trail = []; player.rot = 0;
   spawnTimer = 60;
@@ -333,6 +961,9 @@ function doJump(){
     if (time - overTime > 0.5) startGame();
     return;
   }
+  // 结局阶段：剧情接管，玩家不能再跳，保证一定会撞上去
+  if (finalPhase === 'spawn' || finalPhase === 'slowmo' || finalPhase === 'fly') return;
+
   if (player.onGround){
     player.vy = JUMP_V;
     player.onGround = false;
@@ -364,6 +995,23 @@ addEventListener('keydown', e=>{
   if (e.code==='KeyM'){ Sfx.unlock(); Sfx.toggle(); }
 }, {passive:false});
 
+/* 屏幕坐标 → 内部分辨率坐标 */
+function toGameXY(e){
+  const r = cv.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  return {
+    x: (e.clientX - r.left) / r.width * W,
+    y: (e.clientY - r.top) / r.height * H
+  };
+}
+/* 点是否落在某个命中区内（pad 是额外余量） */
+function inBox(g, box, pad){
+  if (!g || !box) return false;
+  const p = pad || 0;
+  return g.x >= box.x - p && g.x <= box.x + box.w + p &&
+         g.y >= box.y - p && g.y <= box.y + box.h + p;
+}
+
 /* 把点击位置换算成内部分辨率坐标，判断是否点到了静音按钮 */
 function hitMute(e){
   if (!muteBtn) return false;
@@ -376,44 +1024,285 @@ function hitMute(e){
          py >= muteBtn.y - pad && py <= muteBtn.y + muteBtn.h + pad;
 }
 
+let lastPointerAt = 0;             // 上一次处理触摸的时间戳
+let lastPointerType = '';          // 上一次的事件类型（touch / mouse）
+let ignoreUntil = 0;               // 在这个时间点之前，丢弃所有触摸（按钮点击后的去重）
+
 function onPointer(e){
   e.preventDefault();
   Sfx.unlock();
+
+  /* 手机浏览器里，一次触摸会同时触发 touchstart 和 pointerdown，
+     如果两个都处理，就会变成"点一下 = 两次点击"，
+     导致回到标题后立刻又被当成"点屏幕开始"，画面一闪又开局。
+     这里做去重：60ms 内的重复事件直接忽略。 */
+  const nowMs = (typeof performance !== 'undefined' && performance.now)
+    ? performance.now() : Date.now();
+  const type = (e.type || '').indexOf('touch') === 0 ? 'touch' : 'mouse';
+
+  /* 刚点过暂停面板里的按钮：同一根手指后面的 touchstart/pointerdown 全部丢弃，
+     否则「标题」「重开」「继续」会被紧跟的第二个事件再当成一次点击 */
+  if (nowMs < ignoreUntil) return;
+  // 同一根手指的双重事件（间隔极短）直接丢弃
+  if (nowMs - lastPointerAt < 60) return;
+  // touch 之后浏览器可能补发一个 pointerdown，也一并挡掉
+  if (type === 'mouse' && lastPointerType === 'touch' && nowMs - lastPointerAt < 800) return;
+  lastPointerAt = nowMs;
+  lastPointerType = type;
+
+  const g = toGameXY(e);
+
+  /* ── 暂停面板打开时，只处理面板里的三个按钮 ── */
+  if (paused){
+    for (const b of pauseMenuBtns){
+      if (inBox(g, b, 2)){
+        Sfx.pickup();
+        // 记下当前时间，挡掉同一根手指后续补发的事件
+        const t0 = (typeof performance !== 'undefined' && performance.now)
+          ? performance.now() : Date.now();
+        ignoreUntil = t0 + 400;
+        if (b.act === 'resume') resumeGame();
+        else if (b.act === 'restart') restartGame();
+        else if (b.act === 'menu') toTitle();
+        return;
+      }
+    }
+    return;                      // 点面板外不做事，保持暂停
+  }
+
+  /* 标题画面：第一次触摸就把音乐轻轻起起来
+     （浏览器规定必须有一次用户交互才允许出声） */
+  if (state === ST.READY && !bgmArmed){
+    bgmArmed = true;
+    Sfx.bgmStart();
+    Sfx.bgmUpdate(1.0, 1.0, 0, false);   // 标题用最轻柔的那档
+  }
+
   if (hitMute(e)){
+    // 点喇叭：开 / 关全部声音
     Sfx.toggle();
-    Sfx.pickup();     // 给个反馈音
+    Sfx.pickup();
+    ignoreUntil = (typeof performance !== 'undefined' && performance.now)
+      ? performance.now() + 250 : Date.now() + 250;
     return;
   }
+  /* 暂停按钮 */
+  if (inBox(g, pauseBtn, 3) && state === ST.PLAY){
+    Sfx.pickup();
+    pauseGame();
+    return;
+  }
+  /* 游戏结束画面：点右上角暂停键没意义，其余照旧重开 */
   doJump();
+}
+
+/* ── 暂停 / 继续 / 重开 / 回菜单 ── */
+function pauseGame(){
+  if (state !== ST.PLAY) return;
+  paused = true;
+  pauseAnim = 0;
+}
+function resumeGame(){
+  paused = false;
+  pauseMenuBtns = [];
+  last = null;                  // 避免暂停期间累积的时间一次性追上
+  acc = 0;
+}
+function restartGame(){
+  paused = false;
+  pauseMenuBtns = [];
+  last = null;
+  acc = 0;
+  startGame();
+}
+/* 回到标题画面：清空一切，回到开始界面 */
+function toTitle(){
+  // 关掉暂停面板
+  paused = false;
+  pauseMenuBtns = [];
+  pauseAnim = 0;
+  pauseBtn = null;
+  // 清掉计时器，避免继续后累积时间一次性追上来
+  last = null;
+  acc = 0;
+  // 重置整局数据（分数、速度、障碍、成长、碎片、裂纹…）
+  reset();
+  // 回到标题画面
+  state = ST.READY;
+  overTime = 0;
+  dangerGlow = 0;
+  shake = 0;
+  introDrop = false;
+  introGravScale = 1;
+  /* 回标题：不收音乐，改成放轻柔的标题版（同一首，速度更慢） */
+  bgmArmed = true;
+  Sfx.bgmStart();
+  Sfx.bgmUpdate(1.0, 1.0, 0, false);
+  // 注意：这里不要重置 lastPointerAt / ignoreUntil，
+  // 否则同一根手指补发的第二个事件会立刻把游戏又开起来
 }
 
 cv.addEventListener('pointerdown', onPointer, {passive:false});
 cv.addEventListener('touchstart', onPointer, {passive:false});
 
+
+
 function startGame(){
   reset();
   state = ST.PLAY;
   acc = 0;
+  // 开局登场：真正跳一下——跳得更高、滞空更久，落地把土地砸裂
+  // 用比平常小的重力，滞空明显变长，最高点也不出画面
+  player.y = GROUND_Y - player.h;
+  player.vy = JUMP_V * 0.90;     // 起跳速度略低，配合小重力→慢而稳的弧线
+  player.onGround = false;
+  player.scaleY = 1.45;          // 起跳瞬间拉得更长，弹射感更强
+  player.scaleVY = 0;
+  introDrop = true;
+  introGravScale = 0.62;         // 这次跳跃用更小的重力 → 更慢更飘
   Sfx.start();          // 开局音效
+  Sfx.bgmStart();       // 轻轻起一段背景音乐
 }
 
 /* ══════════════ 障碍生成 ══════════════ */
 function spawnObstacle(){
-  if (Math.random() < 0.70){
+  if (Math.random() < 0.62){
     // 地面石块：窄而矮，一次跳跃干脆跨过
     const h = rnd(10, 18);
     const w = rnd(9, 14);
     obstacles.push({ type:'rock', x: W+16, y: GROUND_Y-h, w, h, dead:false, seed: Math.random()*100 });
   } else {
-    // 光点簇
-    const cy = GROUND_Y - rnd(42, 68);
-    for (let i=0;i<3;i++){
-      obstacles.push({
-        type:'orb', x: W+16 + i*12, y: cy + Math.sin(i*1.1)*5,
-        w: 5, h: 5, dead:false, ph: Math.random()*6.28
-      });
+    // 光点：随机挑一种排布，数量、间隔、高低都随机，不会每次都一样
+    spawnOrbs();
+  }
+}
+
+/* 光点排布：沿着角色的跳跃抛物线摆放，跳一下就能串着吃到
+   角色站立脚底 y = GROUND_Y - HERO_H = 104，最高能升 73px（脚底到 31）
+   判定用身体中心：py = 脚底 y - HERO_H*0.5，所以光点要放在
+   “脚底轨迹 - HERO_H*0.5” 的位置，才在跳跃的判定范围内 */
+const JUMP_AIR_FRAMES = 2 * Math.abs(JUMP_V) / GRAV;      // 31.7 帧
+const JUMP_HEIGHT = JUMP_V * JUMP_V / (2 * GRAV);          // 73 px
+const BODY_CY_RATIO = 0.5;                                 // 身体中心在角色高度的比例
+
+/* 给定速度，算出跳跃弧线上 t（0~1）处的相对位移 */
+function jumpArcAt(t, spd){
+  const f = t * JUMP_AIR_FRAMES;
+  return {
+    dx: f * spd,
+    dy: JUMP_V * f + 0.5 * GRAV * f * f        // 负数=向上
+  };
+}
+
+/* 弧线上 t 处，身体中心应在的 y（光点放这儿就能吃到）
+   注意：rise 已经是“脚底向上位移”，不要再叠加到 footY 上算两次 */
+function arcOrbY(t){
+  const f = t * JUMP_AIR_FRAMES;
+  const rise = -(JUMP_V * f + 0.5 * GRAV * f * f);        // 正数 = 向上位移
+  const footY = (GROUND_Y - HERO_H) - rise;               // 此刻脚底 y
+  return footY + HERO_H * BODY_CY_RATIO - 2.5;            // 身体中心，-2.5 扣掉光点半边
+}
+
+/* 沿跳跃弧线放一串光点：从 t0 到 t1 之间均匀铺 n 个 */
+function addArcOrbs(orbs, t0, t1, n, spd){
+  for (let i = 0; i < n; i++){
+    const t = n === 1 ? (t0 + t1) / 2 : t0 + (t1 - t0) * (i / (n - 1));
+    orbs.push({ dx: jumpArcAt(t, spd).dx, y: arcOrbY(t) });
+  }
+}
+
+/* 沿地面放一串光点：跑着就能捡，y 是身体中心高度 */
+function addGroundOrbs(orbs, fromDx, n, gap){
+  const groundY = GROUND_Y - HERO_H * 0.55;
+  for (let i = 0; i < n; i++){
+    orbs.push({ dx: fromDx + i * gap, y: groundY });
+  }
+}
+
+function spawnOrbs(){
+  const orbs = [];
+  const spd = Math.max(BASE_SPEED, speed);
+  const r = Math.random();
+
+  if (r < 0.34){
+    /* ① 完整跳跃弧线：长串 9~14 个，密一点，跳一次串着吃一长溜 */
+    const n = Math.floor(rnd(9, 15));
+    addArcOrbs(orbs, rnd(0.06, 0.12), rnd(0.86, 0.94), n, spd);
+
+  } else if (r < 0.58){
+    /* ② 跑 + 跳：先贴地跑着吃几个，再顺着弧线跳上去吃一串（最爽的一种） */
+    const groundN = Math.floor(rnd(5, 9));
+    const gap = rnd(9, 12);
+    addGroundOrbs(orbs, 0, groundN, gap);
+    const cont = (groundN - 1) * gap + gap;        // 地面段结束的位置
+    const arcN = Math.floor(rnd(8, 13));
+    const t0 = 0.10, t1 = rnd(0.78, 0.90);
+    const arcSpan = jumpArcAt(t1, spd).dx - jumpArcAt(t0, spd).dx;
+    // 让弧线段紧接在地面段之后开始
+    const shift = cont - jumpArcAt(t0, spd).dx;
+    for (let i = 0; i < arcN; i++){
+      const t = t0 + (t1 - t0) * (i / (arcN - 1));
+      orbs.push({ dx: jumpArcAt(t, spd).dx + shift, y: arcOrbY(t) });
+    }
+
+  } else if (r < 0.76){
+    /* ③ 跳 + 跑：先跳上去吃一串，落地后接着跑着吃，收尾很顺 */
+    const arcN = Math.floor(rnd(6, 10));
+    addArcOrbs(orbs, rnd(0.08, 0.14), rnd(0.62, 0.72), arcN, spd);
+    const lastDx = orbs[orbs.length - 1].dx;
+    const groundN = Math.floor(rnd(5, 9));
+    addGroundOrbs(orbs, lastDx + rnd(10, 14), groundN, rnd(9, 12));
+
+  } else if (r < 0.88){
+    /* ④ 长贴地小径：绵长的一串，跑着捡，偶尔夹一两个略高的要轻跳 */
+    const n = Math.floor(rnd(12, 19));
+    const gap = rnd(9, 12);
+    const groundY = GROUND_Y - HERO_H * 0.55;
+    for (let i = 0; i < n; i++){
+      // 中间偶尔抬高一两个，形成“跑着跑着轻跳一下”的节奏
+      const lift = (i > 1 && i < n - 2 && Math.random() < 0.18) ? rnd(16, 26) : 0;
+      orbs.push({ dx: i * gap, y: groundY - lift });
+    }
+
+  } else {
+    /* ⑤ 高低起伏的波浪链：一上一下交替，跑跳结合，节奏感强 */
+    const n = Math.floor(rnd(11, 17));
+    const gap = rnd(9, 12);
+    const groundY = GROUND_Y - HERO_H * 0.55;
+    const amp = rnd(14, 26);
+    const freq = rnd(0.55, 0.95);
+    const ph = Math.random() * 6.28;
+    for (let i = 0; i < n; i++){
+      // 用 |sin| 做成“触地—跳起—触地”的拱形循环
+      const wave = Math.abs(Math.sin(i * freq + ph));
+      orbs.push({ dx: i * gap, y: groundY - amp * wave });
     }
   }
+
+  // 统一落地：夹到画面内、避开石块、生成
+  for (const o of orbs){
+    const y = Math.max(20, Math.min(GROUND_Y - 10, o.y));
+    const ox = W + 16 + o.dx;
+    if (obstacles.some(s => s.type === 'rock' && Math.abs(s.x - ox) < 26)) continue;
+    obstacles.push({
+      type:'orb', x: ox, y,
+      w: 5, h: 5, dead:false, ph: Math.random()*6.28,
+      bob: rnd(0, 6.28)
+    });
+  }
+}
+
+/* 弹性弹簧：把 scaleY 拉回 1，带阻尼和余震 */
+function updateSpring(dt){
+  const K = 0.375;     // 弹力（越大回得越快）
+  const DAMP = 0.745;  // 阻尼（越小越"弹"）——调小一点点，余震更多
+  player.scaleVY += (1 - player.scaleY) * K;
+  player.scaleVY *= DAMP;
+  player.scaleY += player.scaleVY;
+  // 限幅，避免夸张到看不下去
+  player.scaleY = Math.max(0.50, Math.min(1.55, player.scaleY));
+  // 安全兜底：万一算出非法值，直接归位
+  if (!isFinite(player.scaleY)) { player.scaleY = 1; player.scaleVY = 0; }
 }
 
 /* ══════════════ 更新 ══════════════ */
@@ -427,25 +1316,103 @@ function update(dt){
   }
   updateParticles();
   if (shake > 0.15) shake *= 0.88; else shake = 0;
+  // 升级闪光衰减
+  if (growthFlash > 0) growthFlash = Math.max(0, growthFlash - dt * 2.6);
 
-  if (state !== ST.PLAY) return;
+  // 弹性弹簧在任何状态下都要更新，否则撞车瞬间如果正好被压扁，
+  // scaleY 会冻结在 0.50 再也不回弹，角色看起来就像"消失"了
+  updateSpring(dt);
+
+  if (state !== ST.PLAY){ settleCamera(dt); return; }
+
+  /* 结局飞出去期间：接管整个更新，世界静下来只剩角色在空中打转 */
+  if (updateFinale(dt)) return;
 
   /* 速度与分数 */
-  speed = Math.min(MAX_SPEED, BASE_SPEED + dist*0.00042);
+  /* 速度：正常线性增长；到达 ×1.5 满级后开启"狂飙"，越跑越快 */
+  const baseTarget = Math.min(MAX_SPEED, BASE_SPEED + dist*0.00042);
+  if (growthStep >= 5){
+    /* 满级后的加速：用"平滑起步 + 越来越陡"的曲线，
+       刚满级就明显快一截，之后一路飙升到 FINAL_SPEED。
+       t: 0（刚满级）→ 1（到 1500 分） */
+    const t = Math.max(0, Math.min(1, (score - BOOST_START_SCORE) / (FINAL_SCORE - BOOST_START_SCORE)));
+    // 前段先冲一截（立刻有感），后段越来越陡
+    const curve = Math.pow(t, 0.55) * 0.50 + Math.pow(t, 2.2) * 0.50;
+    // 满级瞬间就从 5.6 提到 6.2 起步，比原来的上限还快
+    const startSpeed = MAX_SPEED * 1.10;
+    const boost = startSpeed + (FINAL_SPEED - startSpeed) * curve;
+    speed = Math.max(baseTarget, boost);
+  } else {
+    speed = baseTarget;
+  }
   dist += speed;
   score = Math.floor(dist / 24);
+
+  /* ── 结局：到 1800 分时，前方生成一块灰色巨石 ── */
+  if (finalPhase === 'none' && score >= FINAL_SCORE){
+    finalPhase = 'spawn';
+    finalTimer = 0;
+    // 巨石放在画面右侧外，位置按当前速度算，
+    // 保证从出现到撞上有足够时间看清（约 0.35 秒）
+    const leadDist = Math.max(W + 40, speed * 60 * 0.35 + player.x + 90);
+    finalRock = {
+      type: 'finalRock',
+      x: leadDist,
+      y: GROUND_Y - 44,          // 两倍大小
+      w: 44, h: 44,              // 普通石头 22x22 的两倍
+      dead: false
+    };
+    obstacles.push(finalRock);
+    // 让角色稳稳落在地面上，保证正面撞上（不会被跳过去）
+    player.vy = Math.max(player.vy, 2.2);
+    player.onGround = false;
+    Sfx.smash(1.0);              // 一声低沉的轰
+    shake = Math.max(shake, 4);
+  }
   // 天空慢慢转暖：跑到约 72000 时达到最暖
-  skyWarmth = Math.min(1, dist / 72000);
+  // 天空：800 分（dist 19200）走完 清晨→中午→晚霞
+  // 入夜终点保持不变的 dist 27800，所以黄昏这段相应缩短
+  const d = dist;
+  const DUSK_AT = 19200;      // 800 分：晚霞
+  const NIGHT_END = 27800;    // 约 1158 分：完全入夜（不变）
+  if (d <= DUSK_AT){
+    skyPhase = d / (DUSK_AT / 2);            // 0 → 2（清晨→中午→晚霞）
+  } else {
+    skyPhase = 2 + Math.min(1, (d - DUSK_AT) / (NIGHT_END - DUSK_AT));
+  }
+
+  /* 背景音乐跟着游戏走：
+     - 速度越快 → BPM 越快、律动更密
+     - 等级越高 → 整段旋律升调，听起来更"长大"
+     - 天色越晚 → 降八度、变安静
+     - 结局阶段 → 音乐退到背后 */
+  Sfx.bgmUpdate(growth, speed / BASE_SPEED,
+                skyPhase, finalPhase !== 'none');
+
+  /* 结局阶段：巨石接近时进入慢放，让玩家看清"要撞上了" */
+  if (finalPhase === 'spawn' && finalRock && !finalRock.dead){
+    const gap = finalRock.x - (player.x + player.w);
+    if (gap < 62 && gap > -6){
+      finalPhase = 'slowmo';
+      Sfx.slowmo();                     // 一声低沉的"时间被拖慢"
+    }
+  }
+  if (finalPhase === 'slowmo'){
+    // 速度逐渐降下来，画面像踩了刹车
+    speed = Math.max(0.55, speed * 0.90);
+  }
 
   /* 物理 */
-  player.vy += GRAV;
+  player.vy += GRAV * (introDrop ? introGravScale : 1);
   player.y += player.vy;
 
   if (player.y + player.h >= GROUND_Y){
     if (!player.onGround){
       // 砸地感：按冲击速度决定压扁程度
       const impact = Math.min(1, Math.max(0.28, (player.vy - 1.2) / 7));
-      player.scaleY = 1 - (0.24 + impact * 0.15);   // 压到 0.61~0.76
+      // 开局这一下砸得更狠，压得更扁，力反馈更明显
+      const extra = (introDrop ? 0.20 : 0);
+      player.scaleY = 1 - (0.24 + impact * 0.15 + extra);
       player.scaleVY = 0;
       player.squash = 0.09 + impact * 0.08;
       Sfx.land(0.45 + impact * 0.55);   // 落地音效，砸得越狠越响
@@ -459,7 +1426,55 @@ function update(dt){
         });
       }
       // 震屏更明显
-      shake = Math.max(shake, 1.6 + impact * 2.6);
+      shake = Math.max(shake, 1.6 + impact * 2.6 + (introDrop ? 2.4 : 0));
+
+      // 开局这一跳：把土地砸裂
+      if (introDrop){
+        introDrop = false;
+        introGravScale = 1;
+        cracks = makeCracks(bodyCX());
+
+        // 溅起的碎土块，比平时更多更猛更散
+        for (let i = 0; i < 34; i++){
+          const dir = Math.random() < 0.5 ? -1 : 1;
+          particles.push({
+            x: bodyCX() + rnd(-10, 10), y: GROUND_Y + rnd(-4, 1),
+            vx: dir * rnd(0.6, 5.0), vy: rnd(-4.2, -0.8),
+            life: 1, dec: rnd(0.024, 0.045), size: rnd(1, 3.4),
+            col: Math.random() < 0.4 ? '#3f7a58'
+               : (Math.random() < 0.5 ? '#7a6a4a' : '#a8a08a')
+          });
+        }
+        // 细碎石屑：小而轻，向四周轻盈飞散，带一点闪
+        for (let i = 0; i < 26; i++){
+          const ang = rnd(-Math.PI, 0);              // 往上方扇面散开
+          const spd = rnd(1.4, 4.6);
+          particles.push({
+            x: bodyCX() + rnd(-12, 12), y: GROUND_Y + rnd(-3, 2),
+            vx: Math.cos(ang) * spd * 1.15,
+            vy: Math.sin(ang) * spd * 0.9,
+            life: 1, dec: rnd(0.018, 0.036),
+            size: rnd(0.7, 1.9),
+            col: Math.random() < 0.35 ? '#d8e8c0'
+               : (Math.random() < 0.5 ? '#8fd4a2' : '#b8ac92')
+          });
+        }
+        // 细小的浮尘：更慢、更轻，向上飘一会儿再落
+        for (let i = 0; i < 14; i++){
+          particles.push({
+            x: bodyCX() + rnd(-16, 16), y: GROUND_Y - rnd(0, 6),
+            vx: rnd(-1.1, 1.1), vy: rnd(-1.5, -0.3),
+            life: 1, dec: rnd(0.010, 0.020),
+            size: rnd(1.0, 2.2),
+            col: Math.random() < 0.5 ? '#cfe8d8' : '#a8c8a8'
+          });
+        }
+
+        // 两圈冲击环，一大一小
+        rings.push({ x: bodyCX(), y: GROUND_Y, r: 4, life: 1, color: '#e8f4c8' });
+        rings.push({ x: bodyCX(), y: GROUND_Y, r: 3, life: 0.85, color: '#ffd977' });
+        Sfx.land(1);        // 这一下砸得最重
+      }
     }
     player.y = GROUND_Y - player.h;
     player.vy = 0;
@@ -468,15 +1483,6 @@ function update(dt){
     player.onGround = false;
   }
   player.squash *= 0.85;
-
-  /* ── 弹性弹簧：自动回到 1，带阻尼和余震 ── */
-  const K = 0.34;      // 弹力（越大回得越快）
-  const DAMP = 0.72;   // 阻尼（越小越"弹"）
-  player.scaleVY += (1 - player.scaleY) * K;
-  player.scaleVY *= DAMP;
-  player.scaleY += player.scaleVY;
-  // 限幅，避免夸张到看不下去
-  player.scaleY = Math.max(0.50, Math.min(1.55, player.scaleY));
 
   if (player.invuln > 0) player.invuln -= dt;
 
@@ -503,30 +1509,73 @@ function update(dt){
     spawnTimer = jumpSpan + 40 + rnd(0, 70);
   }
 
+  /* 结局阶段不再生成新障碍，让画面干净、专注在巨石上 */
+  if (finalPhase === 'spawn' || finalPhase === 'slowmo'){
+    spawnTimer = Math.min(spawnTimer, 999999);   // 冻结生成计数
+  }
+
   /* 障碍更新 */
   for (const o of obstacles){
     o.x -= speed;
+    // 光点各自轻微上下浮动（相位不同，不会整齐划一）
+    if (o.type === 'orb' && !o.dead && o.bob !== undefined){
+      o.by = Math.sin(time*2.2 + o.bob) * 1.8;
+    }
     if (o.type === 'orb' && !o.dead){
       const px = bodyCX(), py = bodyCY();
-      if (Math.abs(px - (o.x+2.5)) < 13 && Math.abs(py - (o.y+2.5)) < 15){
+      if (Math.abs(px - (o.x+2.5)) < 13 && Math.abs(py - (o.y + (o.by||0) +2.5)) < 15){
         o.dead = true;
         score += 5;
         Sfx.pickup();          // 吃光点音效
+        const oy = o.y + (o.by || 0);
+
+        /* ── 吃光点长大：每涨够 0.1 倍就闪一下、响一声、冒特效 ── */
+        if (growth < GROWTH_MAX){
+          growth = Math.min(GROWTH_MAX, growth + growthPerOrb());
+          const stepNow = Math.floor((growth - 1) / 0.1 + 0.0001);   // 0~5
+          if (stepNow > growthStep){
+            growthStep = stepNow;
+            growthFlash = 1;                    // 触发闪光
+            Sfx.levelUp(stepNow);               // 升级音效
+            // 金色扩散环：两圈，一大一小
+            rings.push({ x: bodyCX(), y: bodyCY(), r: 6, life: 1, color: '#fff2b0' });
+            rings.push({ x: bodyCX(), y: bodyCY(), r: 3, life: 0.8, color: '#ffd977' });
+            // 向上飘的金色小星
+            for (let i = 0; i < 14; i++){
+              const ang = -Math.PI/2 + rnd(-0.9, 0.9);
+              const spd = rnd(1.0, 2.8);
+              particles.push({
+                x: bodyCX() + rnd(-8, 8), y: bodyCY() + rnd(-10, 10),
+                vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd,
+                life: 1, dec: rnd(0.020, 0.040), size: rnd(1, 2.4),
+                col: Math.random() < 0.5 ? '#fff6d0' : '#ffd977'
+              });
+            }
+            // 飘字提示当前倍率（用 big 标记，绘制时放大加粗）
+            popups.push({
+              x: bodyCX(), y: bodyCY() - 16, life: 1, big: true,
+              text: '×' + (1 + growthStep * 0.1).toFixed(1)
+            });
+            // 关键等级：屏幕中上方弹一条说明
+            const taunt = GROWTH_TAUNTS[stepNow];
+            if (taunt) levelBanner = { text: taunt, life: 1 };
+          }
+        }
         // 金色火花：放射状飞散
         for (let i=0;i<10;i++){
           const ang = (i / 10) * Math.PI * 2 + rnd(-0.3, 0.3);
           const spd = rnd(1.2, 2.6);
           particles.push({
-            x:o.x+2, y:o.y+2,
+            x:o.x+2, y:oy+2,
             vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 0.3,
             life:1, dec: rnd(0.035,0.055), size: rnd(1,2.2),
             col: Math.random()<0.4 ? '#fffdf0' : (Math.random()<0.6 ? '#ffe98a' : '#ffb347')
           });
         }
         // 扩散光环
-        rings.push({ x:o.x+2.5, y:o.y+2.5, r:2, life:1 });
+        rings.push({ x:o.x+2.5, y:oy+2.5, r:2, life:1 });
         // 冒个小小的 +5
-        popups.push({ x:o.x+2.5, y:o.y-2, life:1, text:'+5' });
+        popups.push({ x:o.x+2.5, y:oy-2, life:1, text:'+5' });
       }
     }
   }
@@ -552,7 +1601,45 @@ function update(dt){
   for (const o of obstacles){
     if (o.dead || o.type === 'orb') continue;
     const ot = o.y + padY + 2, ob = o.y + o.h;
+
+    /* ── 灰色巨石：无敌也砸不碎，撞上就飞出去，进入结局 ── */
+    if (o.type === 'finalRock'){
+      // 判定区放宽一点：就算角色擦着边缘也要撞上，不能让它溜过去
+      if (pr > o.x - 4 && pl < o.x + o.w + 4 && pb > o.y - 6 && pt < o.y + o.h + 6){
+        startFinale(o);
+        return;
+      }
+      continue;
+    }
+
+    /* ── 踩碎判定：横向放宽，但必须真的是"从上面踩下来" ──
+       横向：左右各外扩 8px，脚擦到石头边缘也算踩中
+       纵向：脚底要落在石头顶部附近（上方 15px 到 下方 30% 高度之间）
+       下落：必须正在往下落（vy > 1.5），站着平移撞上去不算 */
+    if (growthStep >= SMASH_STOMP_LV && player.vy > 0.6){
+      const stompL = pl - 14, stompR = pr + 14;     // 横向外扩 14px，擦到边就算
+      const overlapX = stompR > o.x && stompL < o.x + o.w;
+      // 纵向：脚底从石头上方 26px 到石头底，这一段只要在往下落就算踩中
+      const footOnTop = pb > o.y - 26 && pb < o.y + o.h;
+      if (overlapX && footOnTop){
+        smashRock(o, 'stomp');
+        return;
+      }
+    }
+
     if (pr > o.x + padX && pl < o.x + o.w - padX && pb > ot && pt < ob){
+      /* ── 长大了就能砸石头 ──
+         第 3 级（×1.3）起：从上方落下来踩，能把石头踩碎
+         第 5 级（×1.5）起：跑着撞过去也能撞碎 */
+      const fromAbove = player.vy > 0.8 && pb < o.y + o.h * 0.78;
+      if (growthStep >= SMASH_STOMP_LV && fromAbove){
+        smashRock(o, 'stomp');
+        return;
+      }
+      if (growthStep >= SMASH_DASH_LV){
+        smashRock(o, 'dash');
+        return;
+      }
       gameOver();
       return;
     }
@@ -561,7 +1648,135 @@ function update(dt){
   obstacles = obstacles.filter(o => o.x > -40 && !o.dead);
 }
 
+/* ══════════ 砸碎石头 ══════════
+   kind: 'stomp' 踩碎（从上方落下） / 'dash' 撞碎（满级横冲）
+   效果：石头裂成碎片四散 + 石粉 + 冲击环 + 屏幕震动 + 碎裂音 */
+function smashRock(o, kind){
+  if (o.dead) return;
+  o.dead = true;
+
+  const cx = o.x + o.w / 2, cy = o.y + o.h / 2;
+  const stomp = kind === 'stomp';
+  const power = stomp ? 0.68 : 1.0;
+
+  Sfx.smash(power);
+  score += stomp ? 15 : 25;          // 砸碎有奖励分
+
+  /* ① 石头碎片：按石头轮廓切成几块，往四周+上方飞散
+       每块都是多边形，飞出去时自己旋转 */
+  const pieces = stomp ? 9 : 13;
+  for (let i = 0; i < pieces; i++){
+    const ang = (i / pieces) * Math.PI * 2 + rnd(-0.35, 0.35);
+    // 踩碎：碎片更偏向左右上方；撞碎：向前方（左）散得更开
+    const dirX = stomp ? Math.cos(ang) : Math.cos(ang) - 0.85;
+    const dirY = stomp ? Math.sin(ang) : Math.sin(ang) - 0.25;
+    const spd = stomp ? rnd(1.1, 2.9) : rnd(1.8, 4.2);
+    // 随机切一个小多边形碎片
+    const pts = [];
+    const n = 3 + Math.floor(Math.random() * 3);
+    for (let k = 0; k < n; k++){
+      const a2 = (k / n) * Math.PI * 2 + rnd(-0.4, 0.4);
+      const rr = rnd(1.6, stomp ? 4.2 : 5.4);
+      pts.push([Math.cos(a2) * rr, Math.sin(a2) * rr]);
+    }
+    shards.push({
+      x: cx + rnd(-o.w * 0.32, o.w * 0.32),
+      y: cy + rnd(-o.h * 0.32, o.h * 0.32),
+      vx: dirX * spd, vy: dirY * spd - rnd(0.6, 1.9),
+      rot: rnd(0, 6.28), vr: rnd(-0.34, 0.34),
+      pts, scale: 1,
+      life: 1, dec: rnd(0.010, 0.019),
+      col: Math.random() < 0.42 ? '#8674a0' : (Math.random() < 0.55 ? '#5a4a6b' : '#42354f')
+    });
+  }
+
+  /* ② 石粉/碎渣：小颗粒，轻盈飘散 */
+  const dust = stomp ? 20 : 30;
+  for (let i = 0; i < dust; i++){
+    const ang = stomp ? rnd(Math.PI, Math.PI * 2) : rnd(Math.PI * 0.55, Math.PI * 1.45);
+    const spd = rnd(0.7, stomp ? 2.4 : 3.4);
+    shards.push({
+      x: cx + rnd(-o.w * 0.4, o.w * 0.4),
+      y: cy + rnd(-o.h * 0.3, o.h * 0.3),
+      vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - rnd(0.4, 1.5),
+      rot: 0, vr: 0, pts: null, scale: rnd(0.5, 1.1),
+      life: 1, dec: rnd(0.020, 0.040),
+      col: Math.random() < 0.5 ? '#a598bd' : (Math.random() < 0.6 ? '#7d6b96' : '#cfc6e0')
+    });
+  }
+
+  /* ③ 冲击环：一圈白亮、一圈石灰色 */
+  rings.push({ x: cx, y: cy, r: 4, life: 1, color: '#efe6ff' });
+  rings.push({ x: cx, y: cy, r: 2, life: 0.85, color: '#b7a8cf' });
+
+  /* ④ 飘字：踩碎 / 撞碎 */
+  popups.push({
+    x: cx, y: o.y - 6, life: 1, big: true,
+    text: stomp ? '踩碎！' : '撞碎！'
+  });
+
+  /* ⑤ 屏幕震动 */
+  shake = Math.max(shake, stomp ? 5.5 : 8.5);
+}
+
 function updateParticles(){
+  // 地面裂纹：先快速蔓延，原地停留一会儿，再跟着地面滚走
+  if (cracks){
+    if (cracks.grow < 1){
+      cracks.grow = Math.min(1, cracks.grow + 0.16);   // 蔓延稍慢，看得清
+    }
+    // 一出现就跟着地面滚动（和地面草纹同速），不做停留
+    // 注意：这里不能用 state 判断，撞车后 state 会离开 PLAY，
+    // 否则裂纹会卡在原地永远滚不走
+    cracks.x -= speed;
+    if (cracks.x < -70) cracks = null;
+  }
+
+  /* 灰石被撞的闪光衰减 */
+  if (finalRock && finalRock.hitFlash > 0){
+    finalRock.hitFlash = Math.max(0, finalRock.hitFlash - 0.03);
+  }
+
+  /* 关键等级横幅：停留一会儿再淡出 */
+  if (levelBanner){
+    levelBanner.life -= 0.0055;
+    if (levelBanner.life <= 0) levelBanner = null;
+  }
+
+  /* 石头碎片：受重力落地、带着地面一起左移，慢慢淡出 */
+  if (shards.length){
+    for (const sh of shards){
+      if (sh.pts){
+        // 大碎片：抛物线掉落，落地后停在地上跟着地面滚
+        sh.vy += 0.22;
+        sh.x += sh.vx; sh.y += sh.vy;
+        sh.rot += sh.vr;
+        sh.x -= speed;                       // 跟着地面滚走
+        const groundHere = GROUND_Y - 1;
+        if (sh.y > groundHere){
+          sh.y = groundHere;
+          sh.vy = 0; sh.vx *= 0.72;
+          sh.vr *= 0.72;
+          sh.life -= sh.dec * 2.2;           // 落地后加快淡出
+        }
+      } else {
+        // 石粉：轻飘，缓慢下沉，只跟着地面滚
+        sh.vy += 0.030;
+        sh.vx *= 0.985;
+        sh.x += sh.vx - speed;
+        sh.y += sh.vy;
+      }
+      sh.life -= sh.dec;
+    }
+    shards = shards.filter(sh => sh.life > 0 && sh.x > -60);
+    if (shards.length > 160) shards.splice(0, shards.length - 160);
+  }
+
+  // 上限保护：光点很密时狂吃可能堆积太多，超出就丢掉最老的
+  if (particles.length > 420) particles.splice(0, particles.length - 420);
+  if (rings.length > 24) rings.splice(0, rings.length - 24);
+  if (popups.length > 12) popups.splice(0, popups.length - 12);
+
   for (const p of particles){
     p.x += p.vx; p.y += p.vy;
     p.vy += 0.045;
@@ -579,17 +1794,225 @@ function updateParticles(){
 
   /* 飘字 */
   for (const u of popups){
-    u.y -= 0.55;
-    u.life -= 0.028;
+    // 升级大字飘得慢一点、停留久一点，让人看清
+    u.y -= u.big ? 0.42 : 0.55;
+    u.life -= u.big ? 0.016 : 0.028;
     u.x -= speed * 0.3;
   }
   popups = popups.filter(u => u.life > 0);
+}
+
+/* ══════════════ 结局：撞上灰色巨石，旋转着飞出画面 ══════════════ */
+function startFinale(rock){
+  if (finalPhase === 'fly') return;
+  finalPhase = 'fly';
+  finalTimer = 0;
+
+  const cx = bodyCX(), cy = bodyCY();
+
+  // 被撞飞的初速度：往右上方猛飞
+  flyVX = 6.2;                 // 往右飞得快，利落地飞出画面
+  flyVY = -4.2;                // 上冲不大，保证悬停时还在画面里
+  flyRot = 0;
+  flyRotV = 0.19;              // 每帧转的弧度（慢一点，看得清旋转）
+  flyTrail = [];
+
+  shake = 14;                    // 砸得整个屏幕都在抖
+  Sfx.finale();                  // 撞击 + 耳鸣 + 玻璃碎
+  // 紧接着一声闷响，像心脏停了一下（定格段的声音）
+  setTimeout(() => { try { Sfx.impactStop(); } catch(e){} }, 220);
+
+  // 巨石被撞裂，但不碎开，原地亮一下
+  rock.hitFlash = 1;
+
+  // 撞击点爆开一圈白光和碎片
+  rings.push({ x: cx + 6, y: cy, r: 6, life: 1, color: '#ffffff' });
+  rings.push({ x: cx + 6, y: cy, r: 3, life: 0.9, color: '#c8d4e0' });
+  for (let i = 0; i < 26; i++){
+    const ang = rnd(-Math.PI * 0.9, Math.PI * 0.3);
+    const spd = rnd(1.6, 5.2);
+    particles.push({
+      x: cx + 6, y: cy,
+      vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 1.2,
+      life: 1, dec: rnd(0.016, 0.030), size: rnd(1, 3),
+      col: Math.random() < 0.5 ? '#e8eef5' : (Math.random() < 0.5 ? '#b9c4d2' : '#ffffff')
+    });
+  }
+}
+
+/* 每帧推进飞行动画；返回 true 表示这一帧自己接管了更新 */
+/* 非结局时让镜头平滑回中，避免任何残留的偏移/缩放 */
+function settleCamera(dt){
+  if (finalPhase === 'none' || finalPhase === 'done'){
+    camX += (0 - camX) * 0.2;
+    camY += (0 - camY) * 0.2;
+    camZoom += (1 - camZoom) * 0.2;
+    if (Math.abs(camX) < 0.3) camX = 0;
+    if (Math.abs(camY) < 0.3) camY = 0;
+    if (Math.abs(camZoom - 1) < 0.004) camZoom = 1;
+  }
+}
+
+function updateFinale(dt){
+  /* 结局分五段：
+     impact  撞上的瞬间（几乎定格）        0.00 ~ 0.35s
+     rewind  缓慢恢复原速，角色开始转      0.35 ~ 1.55s
+     hold    镜头停住，慢慢转给人欣赏      1.55 ~ 3.55s
+     flyout  从右边旋转着飞出画面          3.55 ~ ...
+     done    弹出结束画面 */
+  if (finalPhase !== 'fly' && finalPhase !== 'done') return false;
+  if (finalPhase === 'done') return false;
+
+  finalTimer += dt;
+  const t = finalTimer;
+
+  /* ── 每段的节奏系数（0=完全停住，1=原速）── */
+  let pace;          // 时间流速
+  let spinPace;      // 旋转速度倍率
+
+  if (t < 0.35){
+    // ① 撞上瞬间：几乎停住，只有极微小的飘移
+    pace = 0.05;
+    spinPace = 0.20;
+  } else if (t < 1.55){
+    // ② 缓慢恢复原速：从 0.05 平滑爬升到 1
+    const k = (t - 0.35) / 1.20;
+    const e = k * k * (3 - 2 * k);          // 缓入缓出
+    pace = 0.05 + e * 0.95;
+    spinPace = 0.20 + e * 1.35;
+  } else if (t < 3.55){
+    // ③ 镜头停住：角色原地悬空，只慢慢旋转
+    //    水平完全不动，稳稳停在画面里给人欣赏
+    pace = 0;
+    spinPace = 0.52;
+  } else {
+    // ④ 飞出前一刻：来一声"嗖"的蓄力
+    if (!windupDone){
+      windupDone = true;
+      Sfx.whoosh();
+    }
+    // 重新加速，从右边转着飞出去（慢慢起速，看得清）
+    const k = Math.min(1, (t - 3.55) / 2.6);
+    pace = k * k * 2.6;                     // 从 0 平滑加速，飞得慢一点看得清
+    spinPace = 0.52 + k * 2.4;
+  }
+
+  /* ── 角色位置与旋转 ── */
+  if (t < 3.55){
+    // ① ② ③ 段：垂直几乎不动，让角色稳稳悬在半空
+    flyVY *= 0.94;                        // 上冲很快被"空气"吃掉
+    player.x += flyVX * pace;
+    player.y += flyVY * Math.max(0.25, pace);
+  } else {
+    // ④ 飞出段：全部还原，冲出去
+    flyVY += 0.10 * pace;
+    player.x += flyVX * pace;
+    player.y += flyVY * pace;
+  }
+  player.rot += flyRotV * spinPace;
+
+  /* 悬停段：把角色软夹在画面里，别飞出顶部 */
+  if (t < 3.55){
+    const minY = -34;                     // 允许稍稍超出顶部一点
+    if (player.y < minY){
+      player.y = minY;
+      flyVY = 0;
+    }
+  }
+
+  /* ── 阶段音效 ── */
+  // 恢复原速开始的那一刻（0.35s）
+  if (t >= 0.35 && !sfxResumeDone){
+    sfxResumeDone = true;
+    Sfx.timeResume();
+  }
+  // 悬停段开始的那一刻（1.55s）：风铃余韵
+  if (t >= 1.55 && !sfxHoverDone){
+    sfxHoverDone = true;
+    Sfx.hoverChime();
+  }
+
+  /* ── 镜头缩放：跟着剧情做"呼吸"，画面更有张力 ── */
+  if (t < 0.35){
+    camZoomTarget = 1.22;                                    // 撞上瞬间：猛推近
+  } else if (t < 1.55){
+    camZoomTarget = 1.22 - ((t - 0.35) / 1.20) * 0.10;       // 拉开到 1.12
+  } else if (t < 3.55){
+    const k = (t - 1.55) / 2.0;
+    camZoomTarget = 1.12 + k * 0.20;                         // 缓缓推近到 1.32
+  } else {
+    const k = Math.min(1, (t - 3.55) / 1.0);
+    camZoomTarget = (1.32 - k * 0.32) + Math.sin(t * 42) * 0.008 * (1 - k);
+  }
+  camZoom += (camZoomTarget - camZoom) * 0.14;
+
+  /* ── 镜头 ── */
+  if (t >= 1.55 && camHoldX === null) camHoldX = camX;   // 记住"停住"那一刻的镜头
+  if (t < 1.55){
+    // 跟着角色，把它稳在画面中偏左上
+    const targetCamX = Math.max(0, player.x - W * 0.30);
+    const targetCamY = Math.min(0, player.y - H * 0.55);
+    camX += (targetCamX - camX) * 0.09;
+    camY += (targetCamY - camY) * 0.09;
+  } else if (t < 3.55){
+    // 镜头停住：锁定在刚进入这一段的那个位置，不再移动
+    // （camX / camY 保持不变，玩家能安静地看角色转）
+  } else {
+    // 飞出阶段：镜头稍微跟一点，但开始松手让它冲出画面
+    const k = Math.min(1, (t - 3.55) / 1.35);
+    const targetCamX = camHoldX * (1 - k * 0.55);
+    camX += (targetCamX - camX) * 0.08;
+  }
+
+  /* ── 残影：只在真正快速旋转时出现 ── */
+  if (dragPhase() && Math.floor(t * 60) % 2 === 0){
+    flyTrail.push({ x: player.x, y: player.y, rot: player.rot, life: 1 });
+  }
+  for (const tr of flyTrail){ tr.life -= 0.030; }
+  flyTrail = flyTrail.filter(tr => tr.life > 0);
+
+  /* ── 结束判定：角色从右边飞出画面 ── */
+  const offRight = player.x > W + 130;      // 完全飞出画面再远一点
+  if (t > 3.55 && offRight && t > 4.6){
+    finalPhase = 'done';
+    camX = 0; camY = 0;
+    gameOverFinal();
+    return true;
+  }
+  // 兜底：万一飞得太久，硬性收尾
+  if (t > 10.5){
+    finalPhase = 'done';
+    camX = 0; camY = 0;
+    gameOverFinal();
+  }
+  return true;
+}
+
+/* 拖尾只在飞得快的时候留，慢转时更干净 */
+function dragPhase(){
+  return finalTimer > 3.55;
+}
+
+/* 结局的结束画面：记录最高分，进入 OVER 状态 */
+function gameOverFinal(){
+  state = ST.OVER;
+  overTime = time;
+  shake = 0;
+  finaleCleared = true;       // 用结局专属画面
+  Sfx.bgmStop(1.2);           // 音乐缓缓退场，把胜利小曲让出来
+  Sfx.finaleClear();          // 胜利小曲
+  if (score > best){
+    best = score;
+    try { localStorage.setItem('nunu_best', String(best)); } catch(e){}
+  }
 }
 
 function gameOver(){
   state = ST.OVER;
   overTime = time;
   shake = 6;
+  finaleCleared = false;      // 普通撞车，用原来的结束画面
+  Sfx.bgmStop(0.3);      // 音乐立刻退场
   Sfx.over();            // 撞击结束音效
   if (score > best){
     best = score;
@@ -612,57 +2035,127 @@ function rect(x,y,w,h,c){
 }
 
 /* 天空渐变：启动时算好一条 1px 宽的渐变条，用 drawImage 拉伸（平滑且省性能） */
-let skyStrip = null;
-function buildSky(){
-  const h = GROUND_Y;
-  skyStrip = document.createElement('canvas');
-  skyStrip.width = 1;
-  skyStrip.height = h;
-  const g = skyStrip.getContext('2d');
-  const grad = g.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0.00, '#1b2f4d');
-  grad.addColorStop(0.30, '#2e5170');
-  grad.addColorStop(0.52, '#4a7a94');
-  grad.addColorStop(0.72, '#7ba8b4');
-  grad.addColorStop(0.88, '#a9c8c4');
-  grad.addColorStop(1.00, '#cfe0cf');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 1, h);
+/* ── 天空关键帧：每个阶段一组从顶到地的渐变色 ──
+   清晨蓝雾 → 中午晴朗 → 晚霞橙紫 → 入夜深蓝 */
+const SKY_KEYS = [
+  // 0：清晨，蓝雾重，色调冷而淡
+  ['#2a4560', '#42678a', '#6e95a6', '#9cbcb4', '#c8dbc6'],
+  // 1：中午，亮蓝，通透
+  ['#1f5f9e', '#3a86c4', '#67acd8', '#a3d0e2', '#d8ecd8'],
+  // 2：晚霞，橙紫交融
+  ['#2b2a55', '#5c3f6e', '#a55a6a', '#e08560', '#f6c07a'],
+  // 3：入夜
+  ['#101a33', '#1d2b4a', '#2f4262', '#4a5c78', '#6b7a90'],
+];
+
+function skyColorsAt(phase){
+  const p = Math.max(0, Math.min(SKY_KEYS.length - 1, phase));
+  const i0 = Math.floor(p), i1 = Math.min(SKY_KEYS.length - 1, i0 + 1);
+  const t = p - i0;
+  const a = SKY_KEYS[i0], b = SKY_KEYS[i1];
+  return a.map((c, i) => mixHex(c, b[i], t));
 }
 
-function drawSky(){
-  if (skyStrip){
-    ctx.drawImage(skyStrip, 0, 0, 1, GROUND_Y, 0, 0, W, GROUND_Y);
-  } else {
-    rect(0,0,W,GROUND_Y,'#3a5f7d');
+/* ── 太阳：沿弧线轨迹从地平线升起→最高点→落到地平线 ──
+   skyPhase 0   → 刚升起，在地平线附近
+   skyPhase 1   → 中午，最高
+   skyPhase 2   → 晚霞，落回地平线
+   skyPhase >2  → 已落山，不画 */
+function drawSun(){
+  const p = skyPhase;
+  if (p >= 2.06) return;                 // 已落山
+
+  // 轨迹：横向从左缓慢飘到中右，纵向走一道弧
+  const k = Math.max(0, Math.min(1, p / 2));
+  // 横向：左侧升起 → 中间 → 右侧落下（符合日升日落方向）
+  const cx = W * (0.30 + 0.50 * k);
+  // 高度：两端低、中间高（正弦弧）；起点抬高，彻底避开左侧主角
+  const arcH = Math.sin(k * Math.PI) * 70 + 42;
+  const cy = (GROUND_Y - 16) - arcH;
+
+  // 太阳随高度变色：低处橙红，高处金黄
+  const low = 1 - Math.max(0, Math.min(1, arcH / 104));   // 1=低 0=高
+  const core = mixHex('#fff6d0', '#ff8a44', low);
+  const mid  = mixHex('#ffe08a', '#ff6a2c', low);
+  const halo = mixHex('#ffd977', '#ff7a3a', low);
+
+  // 外层大光晕（径向渐变，很淡）
+  const R = 34 + 10 * low;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+  g.addColorStop(0,    'rgba(' + hexRgb(halo) + ',' + (0.30 + 0.20*low).toFixed(3) + ')');
+  g.addColorStop(0.35, 'rgba(' + hexRgb(halo) + ',' + (0.12 + 0.10*low).toFixed(3) + ')');
+  g.addColorStop(1,    'rgba(' + hexRgb(halo) + ',0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, 0, 6.2832);
+  ctx.fill();
+
+  // 太阳本体：像素风格的圆（外圈柔、内圈亮）
+  const rad = 8 + 2 * low;
+  ctx.fillStyle = 'rgba(' + hexRgb(mid) + ',0.55)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad + 1.6, 0, 6.2832);
+  ctx.fill();
+
+  ctx.fillStyle = mid;
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, 0, 6.2832);
+  ctx.fill();
+
+  // 亮心
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad * 0.58, 0, 6.2832);
+  ctx.fill();
+
+  // 晚霞时太阳沉入地平线，下半部被暮色柔和地遮住，像真的在落山
+  if (p > 1.5){
+    const cover = Math.min(1, (p - 1.5) / 0.5);
+    const y0 = cy + rad * 0.15;
+    const y1 = Math.max(y0 + 1, GROUND_Y);
+    const cg = ctx.createLinearGradient(0, y0, 0, y1);
+    const duskCol = hexRgb(mixHex('#e08560', '#8a4a63', 0.45));
+    cg.addColorStop(0,    'rgba(' + duskCol + ',0)');
+    cg.addColorStop(0.35, 'rgba(' + duskCol + ',' + (0.45 * cover).toFixed(3) + ')');
+    cg.addColorStop(1,    'rgba(' + duskCol + ',' + (0.85 * cover).toFixed(3) + ')');
+    ctx.fillStyle = cg;
+    ctx.fillRect(cx - R - 2, y0, R * 2 + 4, y1 - y0);
+  }
+}
+
+function drawSky(pad){
+  const p0 = pad || 0;                 // 向外多铺出去的量（镜头放大/平移时用）
+  // 每帧直接按阶段算出 5 段颜色画渐变，变化看得清
+  const cols = skyColorsAt(skyPhase);
+  const g = ctx.createLinearGradient(0, -p0, 0, GROUND_Y);
+  g.addColorStop(0.00, cols[0]);
+  g.addColorStop(0.32, cols[1]);
+  g.addColorStop(0.60, cols[2]);
+  g.addColorStop(0.82, cols[3]);
+  g.addColorStop(1.00, cols[4]);
+  ctx.fillStyle = g;
+  ctx.fillRect(-p0, -p0, W + p0 * 2, GROUND_Y + p0);
+
+  // 晚霞时地平线附近再补一层暖光，更有黄昏味
+  const dusk = Math.max(0, 1 - Math.abs(skyPhase - 2));   // 在阶段 2 最强
+  if (dusk > 0.02){
+    const glow = ctx.createLinearGradient(0, GROUND_Y - 46, 0, GROUND_Y);
+    glow.addColorStop(0, 'rgba(255,170,110,0)');
+    glow.addColorStop(1, 'rgba(255,150,90,' + (0.55 * dusk).toFixed(3) + ')');
+    ctx.fillStyle = glow;
+    ctx.fillRect(-p0, GROUND_Y - 46, W + p0 * 2, 46);
   }
 
-  /* 黄昏渐变：跑久了天空慢慢转暖 */
-  if (skyWarmth > 0.01){
-    // 越往后越浓，最高 0.55
-    const t = Math.min(1, skyWarmth);
-    // 上层偏紫蓝，下层偏橙
-    const bandCount = 10;
-    for (let i = 0; i < bandCount; i++){
-      const k = i / (bandCount - 1);
-      const y0 = Math.floor(GROUND_Y * k);
-      const y1 = Math.floor(GROUND_Y * (k + 1/bandCount)) + 1;
-      // 底部最暖，顶部带一点暮紫
-      const warm = Math.pow(k, 1.5);
-      const r = 255, g_ = Math.round(150 * warm + 60), b = Math.round(90 * warm);
-      ctx.globalAlpha = t * (0.10 + warm * 0.20);
-      ctx.fillStyle = 'rgb(' + r + ',' + g_ + ',' + b + ')';
-      ctx.fillRect(0, y0, W, Math.max(1, y1 - y0));
-    }
-    ctx.globalAlpha = 1;
-  }
+  safeDraw(drawSun);
 
   /* 星星：闪烁 */
   for (const s of stars){
     const a = Math.max(0, 0.35 + 0.65*Math.sin(time*1.4 + s.ph));
     const fade = Math.max(0, 1 - s.y/72);
-    if (fade <= 0.02 || a <= 0.01) continue;
-    ctx.globalAlpha = a * fade;
+    // 星星只在晚霞之后出现：清晨和中午不该有星
+    const night = Math.max(0, Math.min(1, (skyPhase - 1.85) / 0.9));
+    if (fade <= 0.02 || a <= 0.01 || night <= 0.02) continue;
+    ctx.globalAlpha = a * fade * night;
     rect(s.x, s.y, s.s, s.s, '#eaf6ff');
   }
   ctx.globalAlpha = 1;
@@ -671,24 +2164,73 @@ function drawSky(){
 function drawHills(){
   const scroll = dist;
   // 黄昏时远山也带一点暖调
-  const warm = Math.min(1, skyWarmth) * 0.5;
+  // 晚霞时远山带暖紫调，其余时候保持冷色
+  const warm = Math.max(0, 1 - Math.abs(skyPhase - 2)) * 0.5 + (skyPhase > 2 ? (skyPhase - 2) * 0.15 : 0);
   for (const h of hills){
     const off = (scroll * h.par) % (W*2);
     ctx.fillStyle = warm > 0.02 ? mixHex(h.col, '#6b4a52', warm) : h.col;
-    // 逐列填（内部分辨率小，320 列完全够）
-    for (let x=0; x<W; x++){
-      const idx = Math.floor((x + off) % (W*2));
-      const hh = h.pts[idx];
-      ctx.fillRect(x, (h.baseY - hh)|0, 1, (H - (h.baseY - hh))|0);
+    // 连成一条连续山脊线（超采样下边缘会自然抗锯齿，比逐列方块柔和）
+    const x0 = -1 - GPAD, x1 = W + 1 + GPAD;
+    ctx.beginPath();
+    ctx.moveTo(x0, H);
+    for (let x = x0; x <= x1; x++){
+      const idx = Math.floor((((x + off) % (W*2)) + W*2) % (W*2));
+      ctx.lineTo(x, h.baseY - h.pts[idx]);
     }
+    ctx.lineTo(x1, H);
+    ctx.closePath();
+    ctx.fill();
+
+    /* 山脚雾化：底部向下淡出，和地面衔接更自然，不会出现硬边空档 */
+    const fog = ctx.createLinearGradient(0, h.baseY - h.amp*0.2, 0, GROUND_Y);
+    fog.addColorStop(0, 'rgba(' + hexRgb(h.col) + ',0)');
+    fog.addColorStop(0.55, 'rgba(' + hexRgb(h.col) + ',0.55)');
+    fog.addColorStop(1, 'rgba(' + hexRgb(h.col) + ',0.92)');
+    ctx.fillStyle = fog;
+    ctx.fillRect(-GPAD, h.baseY - h.amp*0.2, W + GPAD * 2, GROUND_Y - (h.baseY - h.amp*0.2) + 2);
+
+    // 山脊顶部补一道很淡的亮边，让层次更分明
+    ctx.globalAlpha = 0.16;
+    ctx.strokeStyle = '#9fd2dd';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    const sx0 = -1 - GPAD, sx1 = W + 1 + GPAD;
+    for (let x = sx0; x <= sx1; x++){
+      const idx = Math.floor(((x + off) % (W*2) + W*2) % (W*2));
+      const y = h.baseY - h.pts[idx];
+      if (x === sx0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
   }
 }
 
-/* 颜色混合工具：a 向 b 混 t */
+/* 颜色解析：同时支持 '#3f7a58' 和 'rgb(63,122,88)' 两种写法
+   （mixHex 的返回值是 rgb() 格式，可能再次被传进 mixHex，必须都能解析） */
+function parseCol(c){
+  if (typeof c !== 'string') return [255, 0, 255];
+  const s = c.trim();
+  if (s[0] === '#'){
+    let h = s.slice(1);
+    if (h.length === 3) h = h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+    return [parseInt(h.slice(0,2),16), parseInt(h.slice(2,4),16), parseInt(h.slice(4,6),16)];
+  }
+  const m = s.match(/rgba?\(([^)]+)\)/);
+  if (m){
+    const p = m[1].split(',').map(v => parseFloat(v));
+    return [p[0]||0, p[1]||0, p[2]||0];
+  }
+  return [255, 0, 255];
+}
+function hexRgb(c){
+  const p = parseCol(c);
+  return p[0] + ',' + p[1] + ',' + p[2];
+}
 function mixHex(a, b, t){
-  const pa = [parseInt(a.slice(1,3),16), parseInt(a.slice(3,5),16), parseInt(a.slice(5,7),16)];
-  const pb = [parseInt(b.slice(1,3),16), parseInt(b.slice(3,5),16), parseInt(b.slice(5,7),16)];
+  const pa = parseCol(a), pb = parseCol(b);
   const m = pa.map((v,i)=> Math.round(v + (pb[i]-v)*t));
+  // 兜底 NaN：任何一项非法就退回原色，避免 addColorStop 抛异常导致整帧渲染中断
+  for (let i=0;i<3;i++) if (!isFinite(m[i])) return typeof a === 'string' ? a : '#000000';
   return 'rgb(' + m[0] + ',' + m[1] + ',' + m[2] + ')';
 }
 
@@ -710,34 +2252,313 @@ function drawClouds(){
     ctx.fillStyle = '#cfe4ec';
     ctx.beginPath();
     ctx.ellipse(x+wi*0.5, y+hi*0.78, wi*0.4, hi*0.22, 0, 0, 6.2832); ctx.fill();
+
+    /* 云顶一层很淡的暖光，跟天空融合得更自然 */
+    ctx.globalAlpha = 0.30;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(x+wi*0.45, y+hi*0.20, wi*0.22, hi*0.30, 0, 0, 6.2832); ctx.fill();
+
     ctx.globalAlpha = 1;
   }
 }
 
 function drawGround(){
-  const warm = Math.min(1, skyWarmth) * 0.42;
+  const warm = Math.min(1, Math.max(0, 1 - Math.abs(skyPhase - 2)) * 0.42 + (skyPhase > 2 ? Math.min(0.18, (skyPhase-2)*0.09) : 0));
   const cBase = warm > 0.02 ? mixHex('#3f7a58', '#6a6b3a', warm) : '#3f7a58';
   const cTop  = warm > 0.02 ? mixHex('#7fd39c', '#c9c07a', warm) : '#7fd39c';
   const cEdge = warm > 0.02 ? mixHex('#57a878', '#8d8a52', warm) : '#57a878';
-  rect(0, GROUND_Y, W, H-GROUND_Y, cBase);
-  rect(0, GROUND_Y, W, 2, cTop);
-  rect(0, GROUND_Y+2, W, 1, cEdge);
 
-  /* 草叶（随地面滚动） */
+  /* 土壤主体：竖向渐变，往下越来越深，比一整块纯色有厚度 */
+  const g = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  g.addColorStop(0, cBase);
+  g.addColorStop(0.45, mixHex(cBase, '#1d3b2c', 0.22));
+  g.addColorStop(1, mixHex(cBase, '#12291f', 0.42));
+  ctx.fillStyle = g;
+  ctx.fillRect(-GPAD, GROUND_Y, W + GPAD * 2, H - GROUND_Y + GPAD);
+
+  /* 地平线：柔和的亮边过渡 */
+  const eg = ctx.createLinearGradient(0, GROUND_Y - 1, 0, GROUND_Y + 5);
+  eg.addColorStop(0, 'rgba(255,255,255,0)');
+  eg.addColorStop(0.28, cTop);
+  eg.addColorStop(0.55, cEdge);
+  eg.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = eg;
+  ctx.fillRect(-GPAD, GROUND_Y - 1, W + GPAD * 2, 6);
+
+  /* 草叶（随地面滚动）：细一点、高低错落，超采样下更像真草 */
   const off = dist % 7;
-  for (let x = -7; x < W+7; x += 7){
+  for (let x = -GPAD - 7; x < W + GPAD + 7; x += 7){
     const bx = x - off;
-    const hh = 3 + (Math.abs(Math.floor((x+dist)/7)) % 3);
-    rect(bx, GROUND_Y-hh, 1, hh, '#8fdcaa');
+    const k = Math.abs(Math.floor((x + dist) / 7));
+    const hh = 3 + (k % 3);
+    // 主草叶
+    rect(bx, GROUND_Y - hh, 0.7, hh, '#8fdcaa');
+    // 旁边一根小短草，错开半像素，层次更密
+    if (k % 2 === 0) rect(bx + 1.6, GROUND_Y - hh * 0.6, 0.6, hh * 0.6, '#6fc493');
+    // 草尖一点点高光
+    if (k % 3 === 0) rect(bx, GROUND_Y - hh, 0.7, 0.8, '#c3f5d2');
   }
-  /* 土壤竖纹 */
+
+  /* 土壤竖纹（暗条纹，淡一点，别抢戏） */
   const off2 = dist % 24;
-  for (let x = -24; x < W+24; x += 24){
-    rect(x - off2, GROUND_Y+8, 2, H-GROUND_Y-8, '#356b4c');
+  ctx.globalAlpha = 0.5;
+  for (let x = -GPAD - 24; x < W + GPAD + 24; x += 24){
+    rect(x - off2, GROUND_Y + 8, 2, H - GROUND_Y - 8, '#2c5a41');
+  }
+  ctx.globalAlpha = 1;
+
+  /* 零星的小石子，让地面不空 */
+  const off3 = dist % 37;
+  for (let x = -37; x < W + 37; x += 37){
+    const bx = x - off3;
+    const k = Math.abs(Math.floor((x + dist) / 37));
+    if ((k * 7) % 3 === 0) rect(bx + 9, GROUND_Y + 9 + (k % 4), 1.4, 1, '#1a3a2b');
   }
 }
 
+/* 生成一组地面裂纹：从落点向四周放射，带分叉，每条都是折线 */
+function makeCracks(cx){
+  const lines = [];
+  // 主裂纹 8~11 条，向两侧下方放射，裂得又深又长
+  const n = 8 + Math.floor(Math.random() * 4);
+  for (let i = 0; i < n; i++){
+    const dir = i < n / 2 ? -1 : 1;
+    // 越靠中间越陡，越靠外越平
+    const spread = (i % Math.ceil(n / 2)) / Math.max(1, Math.ceil(n / 2) - 1);  // 0~1
+    const len = 14 + Math.random() * 22;
+    const drop = 6 + spread * 9 + Math.random() * 4;
+    const pts = [{ x: 0, y: 0 }];
+    const segs = 3 + Math.floor(Math.random() * 3);
+    for (let k = 1; k <= segs; k++){
+      const t = k / segs;
+      // 折线带抖，像真的裂开
+      const jitterY = (Math.random() - 0.5) * 2.4;
+      pts.push({
+        x: dir * len * t + (Math.random() - 0.5) * 2,
+        y: drop * Math.pow(t, 0.85) + jitterY
+      });
+    }
+    lines.push({ pts, w: 2.2 - spread * 0.8, alpha: 1 - spread * 0.2, branch: false });
+  }
+
+  // 中心附近的短裂纹（更密，形成破碎感）
+  for (let i = 0; i < 4; i++){
+    const dir = i % 2 === 0 ? -1 : 1;
+    const len = 7 + Math.random() * 12;
+    lines.push({
+      pts: [{ x: 0, y: 0 },
+            { x: dir * len * 0.6, y: 4.5 + Math.random() * 3 },
+            { x: dir * len, y: 8 + Math.random() * 5 }],
+      w: 2.4, alpha: 1, branch: false
+    });
+  }
+
+  return { x: cx, life: 1, grow: 0, lines };
+}
+
+/* 开局砸出的地面裂纹：裂在地面土层里，从落点向两侧和深处蔓延 */
+function drawPit(){
+  if (!cracks) return;
+  const cx = cracks.x, gy = GROUND_Y;
+  const grow = Math.max(0, Math.min(1, cracks.grow));
+  // 靠近画面边缘时自然淡出，避免突然消失
+  const edge = Math.min(1, Math.max(0, (cx + 60) / 60));
+  const a0 = edge;
+
+  // 落点处被砸出的碎土坑：一个扁的暗色凹陷，贴着地平线往下压
+  const coreW = 3 + 11 * Math.min(1, grow * 1.5);
+  ctx.globalAlpha = 0.85 * a0;
+  const cg = ctx.createLinearGradient(0, gy, 0, gy + 9);
+  cg.addColorStop(0, '#0d2116');
+  cg.addColorStop(0.5, '#1a3a28');
+  cg.addColorStop(1, 'rgba(20,41,27,0)');
+  ctx.fillStyle = cg;
+  ctx.beginPath();
+  ctx.ellipse(cx, gy + 1.2, coreW, 3.6, 0, 0, 6.2832);
+  ctx.fill();
+
+  ctx.lineCap = 'round';
+
+  // 土层里的裂纹：整体往下压，显得裂进土里
+  const W_DEPTH = 1.0;      // 纵向拉伸系数
+  for (const ln of cracks.lines){
+    const pts = ln.pts;
+    const total = grow * (pts.length - 1);
+    const full = Math.floor(total);
+    const frac = total - full;
+
+    const pathX = [], pathY = [];
+    for (let i = 0; i <= full && i < pts.length; i++){
+      pathX.push(cx + pts[i].x);
+      // y 从地平线往下偏移，让裂纹主体在土层里
+      pathY.push(gy + 1.5 + pts[i].y * W_DEPTH);
+    }
+    // 正在生长的那一段
+    if (full + 1 < pts.length && frac > 0){
+      const p0 = pts[full], p1 = pts[full + 1];
+      pathX.push(cx + p0.x + (p1.x - p0.x) * frac);
+      pathY.push(gy + 1.5 + (p0.y + (p1.y - p0.y) * frac) * W_DEPTH);
+    }
+    if (pathX.length < 2) continue;
+
+    // ① 裂纹主体：深色裂缝
+    ctx.globalAlpha = 0.92 * a0 * ln.alpha;
+    ctx.strokeStyle = '#0a1c12';
+    ctx.lineWidth = ln.w + 0.4;
+    ctx.beginPath();
+    ctx.moveTo(pathX[0], pathY[0]);
+    for (let i = 1; i < pathX.length; i++) ctx.lineTo(pathX[i], pathY[i]);
+    ctx.stroke();
+
+    // ② 裂缝下沿的亮边：泥土被撬起的受光面，让裂缝有深度
+    ctx.globalAlpha = 0.45 * a0 * ln.alpha;
+    ctx.strokeStyle = '#8fd4a2';
+    ctx.lineWidth = Math.max(0.6, ln.w * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(pathX[0], pathY[0] + 1.1);
+    for (let i = 1; i < pathX.length; i++) ctx.lineTo(pathX[i], pathY[i] + 1.1);
+    ctx.stroke();
+
+    // ③ 裂缝上沿一点暗影，加强凹陷感
+    ctx.globalAlpha = 0.35 * a0 * ln.alpha;
+    ctx.strokeStyle = '#2c5a41';
+    ctx.lineWidth = Math.max(0.5, ln.w * 0.35);
+    ctx.beginPath();
+    ctx.moveTo(pathX[0], pathY[0] - 0.9);
+    for (let i = 1; i < pathX.length; i++) ctx.lineTo(pathX[i], pathY[i] - 0.9);
+    ctx.stroke();
+  }
+
+  // 裂纹口外翻的碎土块（小凸起），压在地平线上
+  ctx.globalAlpha = 0.9 * a0 * Math.min(1, grow * 2);
+  ctx.fillStyle = '#4a7a58';
+  for (let i = 0; i < 7; i++){
+    const t = (i + 0.5) / 7;
+    const bx = cx + (t * 2 - 1) * (6 + 11 * grow);
+    const hh = 1.4 + Math.abs(Math.sin(i * 2.1)) * 1.6;
+    ctx.beginPath();
+    ctx.moveTo(bx - 2.4, gy + 2.4);
+    ctx.quadraticCurveTo(bx, gy - hh, bx + 2.4, gy + 2.4);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.lineCap = 'butt';
+}
+
 /* 石块：不规则多边形（用路径） */
+/* 石头碎片：多边形块 + 石粉小点 */
+function drawShards(){
+  for (const sh of shards){
+    const a = Math.max(0, Math.min(1, sh.life));
+    if (sh.pts){
+      ctx.save();
+      ctx.translate(sh.x, sh.y);
+      ctx.rotate(sh.rot);
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.moveTo(sh.pts[0][0] * sh.scale, sh.pts[0][1] * sh.scale);
+      for (let i = 1; i < sh.pts.length; i++){
+        ctx.lineTo(sh.pts[i][0] * sh.scale, sh.pts[i][1] * sh.scale);
+      }
+      ctx.closePath();
+      ctx.fillStyle = sh.col;
+      ctx.fill();
+      // 一道亮边，让碎片有厚度感
+      ctx.strokeStyle = 'rgba(200,188,224,' + (0.55 * a) + ')';
+      ctx.lineWidth = 0.7;
+      ctx.stroke();
+      ctx.restore();
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.globalAlpha = a * 0.85;
+      rect(Math.round(sh.x), Math.round(sh.y), Math.max(1, sh.scale * 1.6), Math.max(1, sh.scale * 1.6), sh.col);
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+/* 结局的灰色巨石：两倍大的石头，冷灰色调，撞上去会亮一下 */
+function drawFinalRock(o){
+  const x = o.x, y = o.y, w = o.w, h = o.h;
+  const flash = o.hitFlash || 0;
+
+  // 压迫感：底部暗影
+  ctx.globalAlpha = 0.35;
+  ctx.beginPath();
+  ctx.ellipse(x + w * 0.5, GROUND_Y + 1, w * 0.62, 4.5, 0, 0, Math.PI * 2);
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // 不规则轮廓
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  ctx.lineTo(x + w * 0.06, y + h * 0.28);
+  ctx.lineTo(x + w * 0.30, y);
+  ctx.lineTo(x + w * 0.72, y + h * 0.08);
+  ctx.lineTo(x + w, y + h * 0.46);
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fillStyle = '#5c5f66';
+  ctx.fill();
+
+  // 亮面
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.30, y);
+  ctx.lineTo(x + w * 0.72, y + h * 0.08);
+  ctx.lineTo(x + w * 0.52, y + h * 0.40);
+  ctx.lineTo(x + w * 0.16, y + h * 0.28);
+  ctx.closePath();
+  ctx.fillStyle = '#8b8f98';
+  ctx.fill();
+
+  // 暗面
+  ctx.beginPath();
+  ctx.moveTo(x, y + h);
+  ctx.lineTo(x + w * 0.10, y + h * 0.60);
+  ctx.lineTo(x + w * 0.48, y + h * 0.78);
+  ctx.lineTo(x + w, y + h * 0.70);
+  ctx.lineTo(x + w, y + h);
+  ctx.closePath();
+  ctx.fillStyle = '#3b3e44';
+  ctx.fill();
+
+  // 裂纹（灰石特有的细裂）
+  ctx.strokeStyle = 'rgba(38,40,45,0.65)';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.42, y + h * 0.16);
+  ctx.lineTo(x + w * 0.50, y + h * 0.42);
+  ctx.lineTo(x + w * 0.40, y + h * 0.62);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.50, y + h * 0.42);
+  ctx.lineTo(x + w * 0.76, y + h * 0.50);
+  ctx.stroke();
+
+  // 高光
+  rect(x + w * 0.28, y + h * 0.18, w * 0.16, h * 0.09, '#b9bec8');
+
+  // 被撞瞬间：整块泛起白光
+  if (flash > 0.01){
+    ctx.globalAlpha = 0.55 * flash;
+    ctx.beginPath();
+    ctx.moveTo(x, y + h);
+    ctx.lineTo(x + w * 0.06, y + h * 0.28);
+    ctx.lineTo(x + w * 0.30, y);
+    ctx.lineTo(x + w * 0.72, y + h * 0.08);
+    ctx.lineTo(x + w, y + h * 0.46);
+    ctx.lineTo(x + w, y + h);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
 function drawRock(o){
   const x = o.x, y = o.y, w = o.w, h = o.h;
   const s = o.seed || 0;
@@ -780,12 +2601,27 @@ function drawRock(o){
 
 function drawOrb(o){
   const a = 0.55 + 0.45*Math.sin(time*6 + o.ph);
-  const cx = o.x + 2.5, cy = o.y + 2.5;
+  const cx = o.x + 2.5, cy = o.y + (o.by || 0) + 2.5;
+
+  /* 外层柔光：径向渐变，在超采样下过渡很顺，像真的在发光 */
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, 7.5);
+  g.addColorStop(0, 'rgba(255,238,160,' + (0.42*a).toFixed(3) + ')');
+  g.addColorStop(0.42, 'rgba(255,214,120,' + (0.20*a).toFixed(3) + ')');
+  g.addColorStop(1, 'rgba(255,200,90,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 7.5, 0, 6.2832);
+  ctx.fill();
+
+  /* 像素核心（保持方块感） */
   ctx.globalAlpha = a*0.5;
   rect(cx-3, cy-3, 6, 6, '#ffd977');
   ctx.globalAlpha = a;
   rect(cx-2, cy-2, 4, 4, '#ffe98a');
   rect(cx-1, cy-1, 2, 2, '#fffdf0');
+  // 一点点高光闪
+  ctx.globalAlpha = a * 0.9;
+  rect(cx-2.5, cy-2.5, 1, 1, '#ffffff');
   ctx.globalAlpha = 1;
 }
 
@@ -793,11 +2629,30 @@ function drawObstacles(){
   for (const o of obstacles){
     if (o.dead) continue;
     if (o.type === 'rock') drawRock(o);
+    else if (o.type === 'finalRock') drawFinalRock(o);
     else if (o.type === 'orb') drawOrb(o);
   }
+  drawShards();        // 石头碎片画在障碍之后、角色之前
 }
 
 function drawPlayer(){
+  /* 结局被撞飞时的旋转残影 */
+  if (finalPhase === 'fly' && flyTrail.length){
+    for (let i = 0; i < flyTrail.length; i++){
+      const tr = flyTrail[i];
+      const a = tr.life * 0.30;
+      if (!heroReady || a < 0.02) continue;
+      ctx.save();
+      ctx.globalAlpha = a;
+      const tw = player.w * growth, th = player.h * growth;
+      ctx.translate(tr.x + tw * 0.5, tr.y + th * 0.5);
+      ctx.rotate(tr.rot);
+      ctx.drawImage(hero, -tw * 0.5, -th * 0.5, tw, th);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+  }
+
   /* 拖尾光尘 */
   for (const t of player.trail){
     ctx.globalAlpha = t.life * 0.5;
@@ -816,12 +2671,16 @@ function drawPlayer(){
   const idleBob = state === ST.READY ? Math.sin(time*2.2) * 1.6 : 0;
 
   // 最终纵向缩放 = 弹簧值 × 跑动微起伏；横向做体积补偿
-  const sy = player.scaleY;
+  // 兜底：万一 scaleY 被算成非法值或过小，角色会"消失"，这里直接归位
+  if (!isFinite(player.scaleY) || player.scaleY <= 0) player.scaleY = 1;
+  const sy = Math.max(0.5, Math.min(1.55, player.scaleY));
   const sx = 1 / Math.sqrt(sy);          // 压扁时变宽、拉长时变窄
-  const dhFinal = player.h * sy;
-  const dwFinal = player.w * sx;
+  // 吃光点长大：视觉上按 growth 放大，但碰撞框（player.w/h）保持不变
+  const gs = growth;
+  const dhFinal = player.h * sy * gs;
+  const dwFinal = player.w * sx * gs;
   const dxFinal = player.x - (dwFinal - player.w)/2;
-  // 脚底对齐地面（压扁/拉长都从脚底开始）
+  // 脚底对齐地面（压扁/拉长/长大都从脚底开始）
   const dy = player.y + (player.h - dhFinal) + idleBob + runBob;
 
   /* 柔和椭圆影子 */
@@ -833,6 +2692,11 @@ function drawPlayer(){
     ctx.beginPath();
     const sw = player.w * (0.62 + Math.min(0.35, airH/240));
     ctx.ellipse(bodyCX(), GROUND_Y + 1, sw*0.55, 2.6, 0, 0, 6.2832);
+    ctx.fill();
+    // 柔边：外圈再叠一层淡的，影子边缘不那么硬
+    ctx.globalAlpha = shadowA * 0.45;
+    ctx.beginPath();
+    ctx.ellipse(bodyCX(), GROUND_Y + 1.4, sw*0.68, 3.6, 0, 0, 6.2832);
     ctx.fill();
     ctx.globalAlpha = 1;
   }
@@ -856,11 +2720,58 @@ function drawPlayer(){
 
   if (state === ST.OVER) ctx.globalAlpha = 0.45;
 
-  if (heroReady){
-    ctx.drawImage(hero, dxFinal, dy, dwFinal, dhFinal);
-  } else {
-    rect(dxFinal, dy, dwFinal, dhFinal, '#e0884f');
+  // 绘制尺寸兜底：宽高必须为正，否则 drawImage 会静默不画，看起来就像角色消失了
+  const cw = Math.max(1, dwFinal), ch = Math.max(1, dhFinal);
+  const cx0 = isFinite(dxFinal) ? dxFinal : player.x;
+  const cy0 = isFinite(dy) ? dy : (GROUND_Y - ch);
+
+  /* 升级闪光：先画一圈金色辉光，再把角色整体提亮一下 */
+  if (growthFlash > 0.02){
+    const f = growthFlash;
+    const mx = cx0 + cw*BODY_CX_RATIO, my = cy0 + ch*0.5;
+    const fr = ch * (0.75 + 0.5*f);
+    const fg = ctx.createRadialGradient(mx, my, 0, mx, my, fr);
+    fg.addColorStop(0, 'rgba(255,250,210,' + (0.55*f).toFixed(3) + ')');
+    fg.addColorStop(0.45, 'rgba(255,225,130,' + (0.30*f).toFixed(3) + ')');
+    fg.addColorStop(1, 'rgba(255,210,100,0)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.arc(mx, my, fr, 0, 6.2832);
+    ctx.fill();
+
+    // 角色外面套一圈亮金边
+    ctx.globalAlpha = 0.55 * f;
+    ctx.strokeStyle = '#fff6c8';
+    ctx.lineWidth = 1.4 + 1.4*f;
+    ctx.strokeRect(cx0 - 1, cy0 - 1, cw + 2, ch + 2);
+    ctx.globalAlpha = state === ST.OVER ? 0.45 : 1;
   }
+
+  // 被撞飞时整只角色旋转着飞出去
+  if (finalPhase === 'fly' && Math.abs(player.rot) > 0.001){
+    ctx.save();
+    ctx.translate(cx0 + cw * 0.5, cy0 + ch * 0.5);
+    ctx.rotate(player.rot);
+    if (heroReady){
+      ctx.drawImage(hero, -cw * 0.5, -ch * 0.5, cw, ch);
+    } else {
+      rect(-cw * 0.5, -ch * 0.5, cw, ch, '#e0884f');
+    }
+    ctx.restore();
+  } else if (heroReady){
+    ctx.drawImage(hero, cx0, cy0, cw, ch);
+  } else {
+    rect(cx0, cy0, cw, ch, '#e0884f');
+  }
+
+  /* 闪光时再叠一层半透明白，让本体也“亮”起来 */
+  if (growthFlash > 0.02){
+    ctx.globalAlpha = 0.45 * growthFlash;
+    ctx.fillStyle = '#fffbe0';
+    ctx.fillRect(cx0, cy0, cw, ch);
+  }
+
   ctx.globalAlpha = 1;
 }
 
@@ -887,7 +2798,13 @@ function drawParticles(){
   for (const u of popups){
     if (u.life <= 0) continue;
     ctx.globalAlpha = Math.min(1, u.life * 1.3);
-    text(u.text, u.x, u.y, 7, '#ffe98a', 'center');
+    if (u.big){
+      // 升级提示：金色大号字带深色描边，一眼看到
+      text(u.text, u.x+1, u.y+1, 11, '#7a4d1f', 'center');
+      text(u.text, u.x, u.y, 11, '#fff2b0', 'center');
+    } else {
+      text(u.text, u.x, u.y, 7, '#ffe98a', 'center');
+    }
   }
   ctx.globalAlpha = 1;
 }
@@ -922,6 +2839,13 @@ function text(str, x, y, size, color, align){
   ctx.textAlign = 'left';
 }
 
+/* 精确测量文字宽度（和 text() 用同一套字体设置） */
+function measureTextW(str, size){
+  ctx.font = 'bold ' + size + 'px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace';
+  const m = ctx.measureText(str);
+  return (m && isFinite(m.width) && m.width > 0) ? m.width : str.length * size;
+}
+
 function panel(x, y, w, h){
   ctx.globalAlpha = 0.9;
   ctx.fillStyle = '#0b1a26';
@@ -938,8 +2862,187 @@ function panel(x, y, w, h){
   ctx.fillRect(x+w-5, y+h-1, 5, 1); ctx.fillRect(x+w-1, y+h-5, 1, 5);
 }
 
+/* ══════════════ 图标：用像素块手绘，不依赖字体 ══════════════ */
+
+/* ⏸ 暂停：两条竖条 */
+function iconPause(x, y, c){
+  rect(x,     y, 2, 8, c);
+  rect(x + 4, y, 2, 8, c);
+}
+
+/* ▶ 继续：向右的三角（9 行，中间最宽） */
+function iconPlay(x, y, c){
+  // 每行 [起始偏移, 宽度]
+  const rows = [
+    [0, 1], [0, 2], [0, 3], [0, 4], [0, 5],
+    [0, 4], [0, 3], [0, 2], [0, 1]
+  ];
+  for (let i = 0; i < rows.length; i++){
+    rect(x + rows[i][0], y + i, rows[i][1], 1, c);
+  }
+}
+
+/* ↻ 重开：一个开口的圆环 + 右上角箭头（经典循环重载符号） */
+function iconRestart(x, y, c){
+  // 圆环（缺口在右上）
+  rect(x + 3, y + 0, 4, 1, c);
+  rect(x + 2, y + 1, 2, 1, c);
+  rect(x + 1, y + 2, 1, 1, c);
+  rect(x + 1, y + 3, 1, 1, c);
+  rect(x + 1, y + 4, 1, 1, c);
+  rect(x + 1, y + 5, 1, 1, c);
+  rect(x + 1, y + 6, 1, 1, c);
+  rect(x + 8, y + 6, 1, 1, c);
+  rect(x + 1, y + 7, 1, 1, c);
+  rect(x + 8, y + 7, 1, 1, c);
+  rect(x + 2, y + 8, 2, 1, c);
+  rect(x + 6, y + 8, 2, 1, c);
+  rect(x + 3, y + 9, 4, 1, c);
+  // 右上缺口处的箭头（指向右）
+  rect(x + 7, y + 0, 2, 1, c);
+  rect(x + 7, y + 1, 3, 1, c);
+  rect(x + 7, y + 2, 2, 1, c);
+}
+
+/* ↺ 回到标题：一个向左的箭头 + 小横杠，一眼能和「重开」区分开 */
+function iconBack(x, y, c){
+  // 箭头尖（左边，指向上/左）
+  rect(x + 0, y + 3, 1, 1, c);
+  rect(x + 1, y + 2, 1, 1, c);
+  rect(x + 1, y + 4, 1, 1, c);
+  rect(x + 2, y + 1, 1, 1, c);
+  rect(x + 2, y + 5, 1, 1, c);
+  rect(x + 3, y + 0, 1, 1, c);
+  rect(x + 3, y + 6, 1, 1, c);
+  // 横线 + 回勾（从箭头尖往右再往下绕）
+  rect(x + 3, y + 3, 1, 1, c);
+  rect(x + 4, y + 3, 1, 1, c);
+  rect(x + 5, y + 3, 1, 1, c);
+  rect(x + 6, y + 3, 1, 1, c);
+  rect(x + 6, y + 4, 1, 1, c);
+  rect(x + 6, y + 5, 1, 1, c);
+  rect(x + 5, y + 6, 1, 1, c);
+  rect(x + 4, y + 6, 1, 1, c);
+}
+
+/* ⌂ 菜单：一座小房子 */
+function iconHome(x, y, c){
+  // 屋顶（逐行加宽）
+  rect(x + 3, y,     2, 1, c);
+  rect(x + 2, y + 1, 4, 1, c);
+  rect(x + 1, y + 2, 6, 1, c);
+  rect(x + 0, y + 3, 8, 1, c);
+  // 墙
+  rect(x + 1, y + 4, 1, 5, c);
+  rect(x + 6, y + 4, 1, 5, c);
+  rect(x + 1, y + 8, 6, 1, c);
+  // 门
+  rect(x + 3, y + 6, 2, 3, c);
+}
+
+/* 暂停按钮：右上角的小方块，里面两条竖杠 */
+function drawPauseBtn(){
+  const bw = 15, bh = 13;
+  const bx = W - bw - 6, by = 38;
+  const hover = Math.sin(time * 3) * 0.5 + 0.5;
+
+  ctx.globalAlpha = 0.78;
+  rect(bx, by, bw, bh, 'rgba(10,26,38,0.78)');
+  ctx.globalAlpha = 1;
+  // 细边框
+  ctx.strokeStyle = 'rgba(159,195,212,0.55)';
+  ctx.lineWidth = 0.6;
+  ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+
+  iconPause(bx + 4, by + 3, '#cfe8f5');
+
+  pauseBtn = { x: bx, y: by, w: bw, h: bh };
+}
+
+/* 暂停面板：三个经典符号横排 —— ▶ 继续 / ↻ 重开 / ⌂ 菜单 */
+function drawPauseMenu(){
+  const a = pauseAnim;
+  ctx.globalAlpha = 0.62 * a;
+  ctx.fillStyle = '#08131f';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  const pw = 108, ph = 52;
+  const px = (W - pw) / 2, py = (H - ph) / 2;
+  ctx.globalAlpha = a;
+  panel(px, py, pw, ph);
+
+  text('暂 停', W / 2, py + 6, 8, '#ffd977', 'center');
+
+  /* 三个按钮 */
+  const bw = 26, bh = 26, gap = 8;
+  const totalW = bw * 3 + gap * 2;
+  const startX = px + (pw - totalW) / 2;
+  const by = py + 19;
+
+  // 顺序：重开 · 继续 · 标题（「继续」放正中间，最顺手）
+  const defs = [
+    { act: 'restart', icon: iconRestart, label: '重开' },
+    { act: 'resume',  icon: iconPlay,    label: '继续' },
+    { act: 'menu',    icon: iconBack,    label: '标题' }
+  ];
+
+  pauseMenuBtns = [];
+  defs.forEach((d, i) => {
+    const bx = startX + i * (bw + gap);
+    // 底板
+    rect(bx, by, bw, bh, 'rgba(24,52,70,0.92)');
+    ctx.strokeStyle = 'rgba(127,211,156,0.55)';
+    ctx.lineWidth = 0.7;
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+    // 图标居中
+    const ix = bx + (bw - 8) / 2, iy = by + 5;
+    d.icon(ix, iy, '#d8f4ff');
+    // 文字
+    text(d.label, bx + bw / 2, by + bh - 8, 5, '#9fc3d4', 'center');
+
+    pauseMenuBtns.push({ x: bx, y: by, w: bw, h: bh, act: d.act });
+  });
+
+  ctx.globalAlpha = 1;
+}
+
+/* ══════════════ 声音图标（右上角小喇叭）══════════════
+   点一下展开/收起声音面板；静音时显示叉号 */
+let muteBtnCache = null;
+
+function drawSoundIcon(){
+  const mx = W - 16, my = 22;
+  const off = Sfx.isMuted();
+
+  ctx.globalAlpha = 0.75;
+  rect(mx-1, my-1, 15, 12, 'rgba(10,26,38,0.75)');
+  ctx.globalAlpha = 1;
+
+  // 喇叭本体
+  const c = off ? '#6f8b99' : '#9fc3d4';
+  rect(mx+1, my+4, 3, 4, c);
+  rect(mx+4, my+2, 2, 8, c);
+
+  if (off){
+    // 叉号
+    rect(mx+8, my+3, 1, 6, '#e08080');
+    rect(mx+9, my+4, 1, 4, '#e08080');
+    rect(mx+10, my+5, 1, 2, '#e08080');
+    rect(mx+10, my+3, 1, 2, '#e08080');
+    rect(mx+10, my+7, 1, 2, '#e08080');
+  } else {
+    // 声波
+    rect(mx+8, my+4, 1, 4, '#9fc3d4');
+    rect(mx+10, my+3, 1, 6, '#9fc3d4');
+  }
+  muteBtnCache = { x: mx-1, y: my-1, w: 15, h: 12 };
+}
+
 function drawUI(){
   if (state === ST.READY){
+    /* 标题画面：音乐维持最轻柔的一档（不跟着游戏速度走） */
+    if (bgmArmed) Sfx.bgmUpdate(1.0, 1.0, 0.4, false);
     ctx.globalAlpha = 0.45;
     ctx.fillStyle = '#08131f';
     ctx.fillRect(0,0,W,H);
@@ -967,10 +3070,16 @@ function drawUI(){
     }
     text('跳过石块 · 收集光点', W/2, 114, 7, '#7fa8bd', 'center');
     text('点右上角小喇叭可静音', W/2, 126, 6, '#5d7f92', 'center');
+    // 非官方声明（只在开始画面底部一行很淡的小字）
+    text('个人非商用练习作品 · 非官方', W/2, H - 12, 5, '#3d5566', 'center');
 
     if (best > 0){
       text('最高分  ' + best, W/2, 132, 8, '#ffd977', 'center');
     }
+
+    // 声音按钮（标题画面也能静音）
+    drawSoundIcon();
+    muteBtn = muteBtnCache;
 
     // 主角展示（带呼吸浮动）
     return;
@@ -980,35 +3089,56 @@ function drawUI(){
   text(String(score).padStart(4,'0'), 7, 6, 13, '#fff6d5');
   text('BEST ' + best, W-7, 7, 7, '#9fc3d4', 'right');
 
-  /* 静音按钮（右上角下方的小喇叭） */
-  const mx = W - 16, my = 22;
-  const muted = Sfx.isMuted();
-  ctx.globalAlpha = 0.75;
-  rect(mx-1, my-1, 15, 12, 'rgba(10,26,38,0.75)');
-  ctx.globalAlpha = 1;
-  // 喇叭本体
-  rect(mx+1, my+4, 3, 4, muted ? '#6f8b99' : '#9fc3d4');
-  rect(mx+4, my+2, 2, 8, muted ? '#6f8b99' : '#9fc3d4');
-  if (muted){
-    // 叉号
-    rect(mx+8, my+3, 1, 6, '#e08080');
-    rect(mx+9, my+4, 1, 4, '#e08080');
-    rect(mx+10, my+5, 1, 2, '#e08080');
-    rect(mx+10, my+3, 1, 2, '#e08080');
-    rect(mx+10, my+7, 1, 2, '#e08080');
-  } else {
-    // 声波
-    rect(mx+8, my+4, 1, 4, '#9fc3d4');
-    rect(mx+10, my+3, 1, 6, '#9fc3d4');
+  /* 等级角标：×1.0 ~ ×1.5，贴在速度条右边，达到关键等级时高亮脉动 */
+  {
+    // 用 growthStep（已经到达的台阶）而不是 growth 原始值：
+    // growth 是连续增长的，toFixed(1) 会提前四舍五入进位，
+    // 导致角标比角色实际大小"跑得更快"，看起来不同步。
+    const lvText = '×' + (1 + growthStep * 0.1).toFixed(1);
+    const tw = lvText.length * 4 + 6;            // 估算宽度
+    const lx = 52;                               // 速度条 x=7 宽 40，右边留 5px
+    const ly = 21;
+    const hit = (growthStep === 3 || growthStep === 5);
+    // 关键等级：金色底 + 轻微脉动
+    const pulse = hit ? (0.55 + 0.45 * Math.sin(time * 5)) : 0;
+    // 底板
+    ctx.globalAlpha = 0.85;
+    rect(lx, ly, tw, 10, hit ? 'rgba(120,80,10,0.85)' : 'rgba(10,26,38,0.72)');
+    ctx.globalAlpha = 1;
+    // 边框
+    ctx.strokeStyle = hit
+      ? 'rgba(255,215,119,' + (0.55 + 0.45 * pulse) + ')'
+      : 'rgba(159,195,212,0.4)';
+    ctx.lineWidth = 0.6;
+    ctx.strokeRect(lx + 0.5, ly + 0.5, tw - 1, 9);
+    // 升级瞬间（growthFlash 还没衰减完）让角标也亮一下，和角色同步
+    const flick = Math.min(1, growthFlash);
+    if (flick > 0.02){
+      ctx.globalAlpha = 0.55 * flick;
+      rect(lx, ly, tw, 10, '#fff6cf');
+      ctx.globalAlpha = 1;
+    }
+    // 文字
+    text(lvText, lx + tw / 2, ly + 2, 7,
+         flick > 0.25 ? '#fffdf0' : (hit ? '#ffe98a' : '#bfe0ee'), 'center');
   }
-  muteBtn = { x: mx-1, y: my-1, w: 15, h: 12 };
+
+  /* 声音按钮（右上角下方的小喇叭，点开展示声音面板） */
+  drawSoundIcon();
+  muteBtn = muteBtnCache;
+
+  /* 暂停按钮：声音图标下方（只在游戏中显示） */
+  if (state === ST.PLAY) drawPauseBtn();
+  else pauseBtn = null;
 
   /* 速度条：挪到左上角分数下方 */
   const sp = Math.max(0, Math.min(1, (speed-BASE_SPEED)/(MAX_SPEED-BASE_SPEED)));
   rect(7, 24, 40, 3, 'rgba(10,26,38,0.8)');
   rect(7, 24, 40*sp, 3, '#ffb347');
 
-  if (state === ST.OVER){
+  if (state === ST.OVER && finaleCleared){
+    drawFinaleOverlay();
+  } else if (state === ST.OVER){
     ctx.globalAlpha = 0.58;
     ctx.fillStyle = '#08131f';
     ctx.fillRect(0,0,W,H);
@@ -1032,27 +3162,156 @@ function drawUI(){
       text('点屏幕 再 来 一 次', W/2, by+bh+10, 8, '#d8f4ff', 'center');
     }
   }
+
+  /* 关键等级说明横幅 */
+  drawLevelBanner();
+
+  /* 暂停面板（盖在最上层） */
+  if (paused) drawPauseMenu();
+}
+
+/* ══════════════ 结局画面 ══════════════
+   恭喜你！(上，黑体加粗) / 撞爆了努努的甲沟炎 / 再来一局 */
+function drawFinaleOverlay(){
+  // 先淡入一层压暗
+  const age = time - overTime;
+  const fade = Math.max(0, Math.min(1, age / 0.5));
+
+  ctx.globalAlpha = 0.72 * fade;
+  ctx.fillStyle = '#050b12';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = 1;
+
+  const cx = W / 2;
+  const ease = 1 - Math.pow(1 - fade, 3);   // 缓出
+
+  /* ── ① 上方：恭喜你！（黑体、加粗、大字）── */
+  const titleY = 34 - (1 - ease) * 12;
+  ctx.globalAlpha = fade;
+  // 三层描边+发光，让它看起来最重
+  text('恭 喜 你 ！', cx + 1.5, titleY + 1.5, 20, '#000000', 'center');
+  text('恭 喜 你 ！', cx, titleY, 20, '#ffe98a', 'center');
+  // 金色辉光
+  {
+    const gw = 96, gh = 16;
+    const gx = cx - gw / 2, gy = titleY + 4;
+    const grd = ctx.createRadialGradient(cx, gy + gh / 2, 2, cx, gy + gh / 2, gw * 0.7);
+    grd.addColorStop(0, 'rgba(255,220,120,' + (0.30 * fade) + ')');
+    grd.addColorStop(1, 'rgba(255,200,90,0)');
+    ctx.fillStyle = grd;
+    ctx.beginPath();
+    ctx.arc(cx, gy + gh / 2, gw * 0.7, 0, 6.2832);
+    ctx.fill();
+  }
+  // 标题下面一道短金线
+  rect(cx - 26, titleY + 24, 52, 1, 'rgba(255,215,119,' + (0.75 * fade) + ')');
+
+  /* ── ② 中间：撞爆了努努的甲沟炎 ── */
+  const subY = 74 + (1 - ease) * 8;
+  ctx.globalAlpha = fade;
+  const tw = measureTextW('“撞爆了努努的甲沟炎”', 9);
+  if (tw < W - 24){
+    text('“撞爆了努努的甲沟炎”', cx, subY, 9, '#cfe3f0', 'center');
+  } else {
+    text('“撞爆了努努的甲沟炎”', cx, subY, 8, '#cfe3f0', 'center');
+  }
+
+  /* ── ③ 下：再来一局（带按钮感）── */
+  const btw = 64, bth = 18;
+  const bx = cx - btw / 2, by = 104;
+  const pulse = 0.5 + 0.5 * Math.sin(time * 3.2);
+  ctx.globalAlpha = fade;
+  rect(bx, by, btw, bth, 'rgba(20,44,60,' + (0.92 * fade) + ')');
+  ctx.strokeStyle = 'rgba(127,211,156,' + ((0.55 + 0.45 * pulse) * fade) + ')';
+  ctx.lineWidth = 0.9;
+  ctx.strokeRect(bx + 0.5, by + 0.5, btw - 1, bth - 1);
+  text('再 来 一 局', cx, by + 5, 9, '#d8f4ff', 'center');
+
+  /* 成绩：最下面一行小字 */
+  text('本次 ' + score + ' 分　·　最高 ' + best, cx, H - 16, 6, 'rgba(159,195,212,' + (0.75 * fade) + ')', 'center');
+
+  ctx.globalAlpha = 1;
+}
+
+/* 关键等级的大字横幅：屏幕中上方，金色描边，淡入淡出 */
+function drawLevelBanner(){
+  if (!levelBanner) return;
+  const life = levelBanner.life;
+  // 前 15% 淡入，最后 30% 淡出
+  let a = 1;
+  if (life > 0.85) a = (1 - life) / 0.15;
+  else if (life < 0.30) a = life / 0.30;
+  a = Math.max(0, Math.min(1, a));
+
+  const txt = levelBanner.text;
+  const size = 9;
+  const padX = 12;                       // 左右留白，文字不贴边
+  const tw = Math.min(W - 16, measureTextW(txt, size) + padX * 2);
+  const bh = 16;
+  const bx = (W - tw) / 2;
+  // 从上方轻轻滑下来
+  const by = 30 - (1 - a) * 6;
+
+  ctx.globalAlpha = 0.85 * a;
+  rect(bx, by, tw, bh, 'rgba(28,18,6,0.9)');
+  ctx.globalAlpha = a;
+  ctx.strokeStyle = 'rgba(255,215,119,' + (0.9 * a) + ')';
+  ctx.lineWidth = 0.8;
+  ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, bh - 1);
+  // 两头的小星
+  rect(bx + 4.5, by + bh / 2 - 1, 2, 2, 'rgba(255,233,138,' + a + ')');
+  rect(bx + tw - 6.5, by + bh / 2 - 1, 2, 2, 'rgba(255,233,138,' + a + ')');
+
+  // 文字垂直居中
+  text(txt, W / 2, by + (bh - size) / 2 + 0.5, size, 'rgba(255,238,168,' + a + ')', 'center');
+  ctx.globalAlpha = 1;
 }
 
 /* ══════════════ 渲染 ══════════════ */
 function render(){
   ctx.save();
+  ctx.setTransform(SS, 0, 0, SS, 0, 0);   // 每帧重置，防止状态残留
+
+  /* ── 镜头：以屏幕中心为轴缩放，再做平移 ──
+     先放大再平移，画面四周始终留有余量，
+     不会因为镜头偏移而在右边露出画布外的空白。 */
+  const z = Math.max(1, camZoom);
+  if (z !== 1 || camX !== 0 || camY !== 0){
+    ctx.translate(W * 0.5, H * 0.5);
+    ctx.scale(z, z);
+    ctx.translate(-W * 0.5, -H * 0.5);
+    ctx.translate(-camX, -camY);
+  }
   if (shake > 0.3){
     ctx.translate((Math.random()-0.5)*shake, (Math.random()-0.5)*shake);
   }
 
-  drawSky();
-  drawHills();
-  drawClouds();
-  drawGround();
-  drawObstacles();
-  drawPlayer();
-  drawParticles();
+  /* 超出画面的部分会被裁掉，避免放大后看到外面 */
+  const camActive = (z !== 1 || camX !== 0 || camY !== 0);
+
+  /* 镜头活动时，把背景多铺出去一圈，保证边缘不露白 */
+  GPAD = camActive ? 90 : 0;
+  safeDraw(() => drawSky(GPAD));
+  safeDraw(drawHills);
+  safeDraw(drawClouds);
+  safeDraw(drawGround);
+  safeDraw(drawPit);
+  safeDraw(drawObstacles);
+  safeDraw(drawPlayer);
+  safeDraw(drawParticles);
 
   ctx.restore();
+  ctx.globalAlpha = 1;                 // 兜底：残留透明度会让画面整体变淡
   // 危险红晕不跟着震动，贴屏幕边
-  if (state === ST.PLAY) drawDangerGlow();
-  drawUI();
+  if (state === ST.PLAY) safeDraw(drawDangerGlow);
+  safeDraw(drawUI);
+  ctx.setTransform(SS, 0, 0, SS, 0, 0);   // UI 之后恢复，避免影响下一帧
+}
+
+/* render 的每个阶段单独包一层保护：
+   即使某一块绘制出问题，也不会让整帧中断（否则会只剩背景） */
+function safeDraw(fn){
+  try { fn(); } catch(err){ /* 单块绘制失败不影响其他部分 */ }
 }
 
 /* ══════════════ 主循环（固定步长） ══════════════ */
@@ -1062,6 +3321,15 @@ function loop(now){
   last = now;
   if (!isFinite(dt) || dt < 0) dt = 0;
   if (dt > 0.1) dt = 0.1;
+
+  /* 暂停时：不推进游戏逻辑，但让面板淡入动画走起来 */
+  if (paused){
+    pauseAnim = Math.min(1, pauseAnim + dt * 7);
+    render();
+    requestAnimationFrame(loop);
+    return;
+  }
+  pauseAnim = 0;
 
   acc += dt;
   let guard = 0;
@@ -1076,7 +3344,6 @@ function loop(now){
 }
 
 /* ══════════════ 启动 ══════════════ */
-buildSky();
 initClouds();
 initStars();
 initHills();
